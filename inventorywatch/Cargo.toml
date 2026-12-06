@@ -1,0 +1,19 @@
+[package]
+name = "inventorywatch"
+description = "Independent Rust/WASM inventory inspection plugin for BeichenMC with InvSee++-compatible commands and permissions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The shared guest host: component bindings (`export!`) and the event plumbing. This crate does not
+# call `generate!` itself, so its WIT types are the same ones `inventorywatch-core` and the other guests use.
+beichen-plugin-bindings.workspace = true
+# The mirror views (the same code the UHC spectate camera opens).
+inventorywatch-core = { path = "../core" }
+# The overflow-requeue retry buffer (`Mutex` statics, as the mirror library).
+parking_lot.workspace = true

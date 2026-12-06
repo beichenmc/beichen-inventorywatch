@@ -1,0 +1,1227 @@
+//! Live and offline inventory / ender-chest mirror views as a WASM guest library shared by the
+//! `inventorywatch` guest (`/invsee`, `/endersee`) and the UHC guest (spectator camera view).
+//!
+//! A viewer opens a `generic_9x6` (inventory) or `generic_9x3` (ender chest) free GUI whose top grid
+//! mirrors another player's storage. The mirror is live both ways:
+//! - target → viewer: `inventory-changed` / `ender-chest-changed` (per tick, only while a view is open)
+//!   update the viewer's grid slot by slot;
+//! - viewer → target: an allowed click runs the click engine, then `gui-click-applied` hands the guest
+//!   the grid, and the changed slots are written to the target (live while it is online; on close
+//!   while it is offline, as the host did).
+//!   An offline target's mirror is a copy: the viewer's offline edits are written into the target's
+//!   live inventory when it joins, before the joining player can act ([`target_joined`]), and the view
+//!   then switches to its live storage. A viewer's change to a slot the target changed since
+//!   the viewer last saw it is dropped, and the click on it is refused.
+//!
+//! One writer per `(target, ender)` in this guest's map: an offline storage has a single editable
+//! mirror. [`open`] refuses a second view while the target is offline, and a target's quit closes
+//! every mirror of it but one (the earliest-opened editable view, else the earliest-opened), so two
+//! live mirrors cannot both keep the pre-quit copy of one playerdata stack and extract it twice.
+//!
+//! A read-only view (no `edit` node) cancels every click that could reach the mirror, so its grid
+//! never changes; own-slot pickup, swap and throw stay usable.
+//!
+//! An external offline write from the same guest (`/invgive`, `/invclear`) goes through
+//! [`edit_offline`]: the open mirrors of that `(target, ender)` storage flush their pending edits
+//! first, and are re-based on what the write left, so the two writers cannot overwrite each other.
+//!
+//! Layout (InvSee++-compatible 6-row grid): mirror slots 0..=35 are the container slots (hotbar
+//! first, `Inventory.items` order), 36..=39 the armour boots→helmet, 40 the offhand, 41..=53 locked
+//! padding. The ender view mirrors the 27 `EnderItems` slots. `get-contents` is in wire order (hotbar
+//! at 36..=44, armour 5..=8, offhand 45); [`wire_of_view`] and [`view_of_wire`] convert.
+//!
+//! Permissions: [`allowed`] takes the first explicit verdict over a node list, else ops (default op);
+//! an exemption is an explicit `true` verdict on an online target.
+//!
+//! Audit: every close appends `<ts> <viewer> <target> <changed-slots>` to [`LOG_FILE`] in the invsee
+//! plugin's data directory (`-` for a view-only session).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{
+    self, EnderChestChangedEvent, EventKind, GuiClickAppliedEvent, GuiClickEvent, GuiClickResult, InventoryChangedEvent,
+    GuiKind, InventoryDragEvent, InventorySlotChange, MenuCloseEvent,
+};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::gui::{self, GuiSlot, GuiSlotKind};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::types::{ChatTarget, GuiItem, Priority};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::{clock, inventory, log, player, server, storage};
+use beichen_plugin_bindings::bindings::gui_context;
+use parking_lot::Mutex;
+
+/// The audit file in the invsee plugin's data directory.
+pub const LOG_FILE: &str = "invsee.log";
+
+/// `/invsee` view gate (also `invseeplusplus.view` and `invseeplusplus.*`).
+pub const VIEW_INV: &[&str] = &["invseeplusplus.invsee.view", "invseeplusplus.view"];
+/// Live-edit gate for the inventory mirror.
+pub const EDIT_INV: &[&str] = &["invseeplusplus.invsee.edit", "invseeplusplus.edit"];
+/// `/endersee` view gate.
+pub const VIEW_ENDER: &[&str] = &["invseeplusplus.endersee.view", "invseeplusplus.view"];
+/// Live-edit gate for the ender-chest mirror.
+pub const EDIT_ENDER: &[&str] = &["invseeplusplus.endersee.edit", "invseeplusplus.edit"];
+/// Target-side opt-out (never spectatable), and the viewer-side bypass of it.
+pub const EXEMPT_INV: &[&str] = &["invseeplusplus.exempt.invsee", "invseeplusplus.exempt"];
+pub const EXEMPT_ENDER: &[&str] = &["invseeplusplus.exempt.endersee", "invseeplusplus.exempt"];
+pub const BYPASS_INV: &[&str] = &["invseeplusplus.bypass-exempt.invsee", "invseeplusplus.bypass-exempt"];
+pub const BYPASS_ENDER: &[&str] = &["invseeplusplus.bypass-exempt.endersee", "invseeplusplus.bypass-exempt"];
+/// Give and clear addon permission nodes (`/invgive`, `/endergive`, `/invclear`, `/enderclear`).
+pub const GIVE_INV: &[&str] = &["invseeplusplus.give.inventory"];
+pub const GIVE_ENDER: &[&str] = &["invseeplusplus.give.enderchest"];
+pub const CLEAR_INV: &[&str] = &["invseeplusplus.clear.inventory"];
+pub const CLEAR_ENDER: &[&str] = &["invseeplusplus.clear.enderchest"];
+/// Clone addon permission nodes (`/invclone`, `/enderclone`).
+pub const CLONE_INV: &[&str] = &["invseeplusplus.clone.inventory"];
+pub const CLONE_ENDER: &[&str] = &["invseeplusplus.clone.enderchest"];
+
+/// Mirrored slots of the inventory view: 36 container + 4 armour + offhand.
+pub const INV_VIEW_LEN: usize = 41;
+/// Mirrored slots of the ender view (`PlayerEnderChestContainer.SLOTS`).
+pub const ENDER_VIEW_LEN: usize = 27;
+
+/// Click types (`ClickType` ordinals, as the `gui-click` event carries them).
+const CLICK_PICKUP: i32 = 0;
+const CLICK_QUICK_MOVE: i32 = 1;
+const CLICK_SWAP: i32 = 2;
+const CLICK_THROW: i32 = 4;
+const CLICK_QUICK_CRAFT: i32 = 5;
+const CLICK_PICKUP_ALL: i32 = 6;
+
+/// Who a view mirrors.
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// Hyphenated lowercase UUID.
+    pub uuid: String,
+    pub name: String,
+    /// Last observed presence. Join/quit events update it; edit and flush paths check the host's
+    /// current player list instead of trusting this snapshot.
+    pub online: bool,
+}
+
+struct View {
+    instance: u64,
+    /// Open order, lowest first. When a target quits, one view per (target, ender) may stay as the
+    /// offline writer: the earliest-opened editable view, else the earliest-opened.
+    seq: u64,
+    viewer_name: String,
+    target: Target,
+    ender: bool,
+    editable: bool,
+    /// The mirror as the viewer sees it (view order, empty = air).
+    shadow: Vec<Vec<u8>>,
+    /// Slots the viewer changed while the target was offline; written through when it is online.
+    pending: BTreeSet<usize>,
+    /// Changed mirror slots for the close audit.
+    changed: BTreeSet<usize>,
+}
+
+/// Open views by viewer uuid. Never held across a host call: a host call can re-enter this guest's
+/// handlers (a `gui.open` closes the viewer's previous view), and this mutex is not reentrant.
+static VIEWS: Mutex<BTreeMap<String, View>> = Mutex::new(BTreeMap::new());
+
+/// Monotonic open order for [`View::seq`].
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn view_len(ender: bool) -> usize {
+    if ender { ENDER_VIEW_LEN } else { INV_VIEW_LEN }
+}
+
+fn rows(ender: bool) -> i32 {
+    if ender { 3 } else { 6 }
+}
+
+/// `get-contents` (wire) index of inventory mirror slot `view`.
+pub fn wire_of_view(view: usize) -> usize {
+    match view {
+        0..=8 => 36 + view,
+        9..=35 => view,
+        36..=39 => 44 - view,
+        _ => 45,
+    }
+}
+
+/// Inventory mirror slot of a wire index, `None` for slots the mirror does not show.
+pub fn view_of_wire(wire: usize) -> Option<usize> {
+    match wire {
+        36..=44 => Some(wire - 36),
+        9..=35 => Some(wire),
+        5..=8 => Some(44 - wire),
+        45 => Some(40),
+        _ => None,
+    }
+}
+
+/// Hyphenated lowercase form of a UUID written hyphenated or simple, `None` for anything else.
+fn normalize_uuid(text: &str) -> Option<String> {
+    let hex: String = match text.len() {
+        36 => {
+            let dashes = [8, 13, 18, 23];
+            if !text.bytes().enumerate().all(|(i, b)| if dashes.contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() }) {
+                return None;
+            }
+            text.chars().filter(|c| *c != '-').collect()
+        }
+        32 if text.bytes().all(|b| b.is_ascii_hexdigit()) => text.to_string(),
+        _ => return None,
+    };
+    let h = hex.to_ascii_lowercase();
+    Some(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+}
+
+/// Permission resolution: the first explicit verdict over the node list wins, else the actor's op level.
+pub fn allowed(actor: &str, nodes: &[&str]) -> bool {
+    nodes
+        .iter()
+        .find_map(|node| player::explicit_permission(actor, node))
+        .unwrap_or_else(|| player::is_op(actor))
+}
+
+/// An explicit exemption on an online target. Offline targets have no permission snapshot: not exempt.
+pub fn exempted(target_uuid: &str, ender: bool) -> bool {
+    let nodes = if ender { EXEMPT_ENDER } else { EXEMPT_INV };
+    nodes.iter().any(|node| player::explicit_permission(target_uuid, node) == Some(true))
+}
+
+/// `/invsee`-style target: an online player by name or uuid, else a uuid, else an offline name (its
+/// offline-mode UUID, which is where `<world>/players/data/` stores an unknown player).
+pub fn resolve_target(arg: &str) -> Target {
+    if let Some(info) = server::get_player_info(arg) {
+        return Target { uuid: info.uuid, name: info.name, online: true };
+    }
+    match normalize_uuid(arg) {
+        Some(uuid) => Target { name: uuid.replace('-', ""), uuid, online: false },
+        None => Target { uuid: server::offline_uuid(arg), name: arg.to_string(), online: false },
+    }
+}
+
+fn pad(mut slots: Vec<Vec<u8>>, len: usize) -> Vec<Vec<u8>> {
+    slots.resize(len, Vec::new());
+    slots
+}
+
+/// The target's storage in view order.
+fn read_storage(target: &Target, ender: bool) -> Vec<Vec<u8>> {
+    match (target.online, ender) {
+        (true, true) => pad(inventory::ender_chest(&target.uuid), ENDER_VIEW_LEN),
+        (true, false) => {
+            let all = inventory::get_contents(&target.uuid);
+            (0..INV_VIEW_LEN).map(|v| all.get(wire_of_view(v)).cloned().unwrap_or_default()).collect()
+        }
+        (false, _) => pad(inventory::offline_storage(&target.uuid, ender), view_len(ender)),
+    }
+}
+
+/// The equipment and padding slots of the inventory view: armour kinds, the offhand and locked padding.
+fn restrictions(ender: bool) -> Vec<GuiSlot> {
+    if ender {
+        return Vec::new();
+    }
+    let armour = |slot: i32, name: &str| GuiSlot { slot, kind: GuiSlotKind::Armor(name.to_string()) };
+    let mut slots = vec![
+        armour(36, "boots"),
+        armour(37, "leggings"),
+        armour(38, "chestplate"),
+        armour(39, "helmet"),
+        GuiSlot { slot: 40, kind: GuiSlotKind::Offhand },
+    ];
+    slots.extend((INV_VIEW_LEN as i32..54).map(|slot| GuiSlot { slot, kind: GuiSlotKind::Locked }));
+    slots
+}
+
+/// Open a mirror of `target` on `viewer`'s screen. The `(target,
+/// ender)` storage has one writer whenever the target is offline, or while an existing view still
+/// has offline edits to flush: otherwise two viewers could extract one playerdata stack. Presence
+/// comes from the current player list, not the target's open-time snapshot. A target quit already
+/// reduced its views to one per `(target, ender)` ([`on_player_quit`]), and its open order keeps the
+/// earliest of them as that writer. Retire the previous
+/// view before the host opens the new menu: the host closes the old menu and defers its
+/// `MenuClose` until this guest window ends, after the new view is recorded. That close carries
+/// the old instance, so it can never retire the new view; removing the old entry here still
+/// flushes its pending grid first and keeps one view per viewer.
+pub fn open(viewer: &str, viewer_name: &str, mut target: Target, ender: bool, editable: bool) -> Result<(), String> {
+    target.online = server::get_player_info(&target.uuid).is_some();
+    {
+        let views = VIEWS.lock();
+        if let Some((_, view)) = views.iter().find(|(other, view)| {
+            other.as_str() != viewer
+                && view.target.uuid == target.uuid
+                && view.ender == ender
+                && (!target.online || !view.pending.is_empty())
+        }) {
+            let what = if ender { "el cofre de fin" } else { "el inventario" };
+            return Err(format!("¡{what} de {} ya está siendo visto por {}!", target.name, view.viewer_name));
+        }
+    }
+    retire(viewer);
+    let shadow = read_storage(&target, ender);
+    let items: Vec<GuiItem> = shadow
+        .iter()
+        .enumerate()
+        .filter(|(_, stack)| !stack.is_empty())
+        .map(|(slot, stack)| GuiItem { slot: slot as i32, stack: stack.clone() })
+        .collect();
+    let what = if ender { "enderchest" } else { "inventory" };
+    let title = serde_json::json!({ "text": format!("{}'s {what}", target.name) }).to_string();
+    gui::open_free_slots(viewer, &title, rows(ender), &items, &restrictions(ender));
+    let Some(instance) = gui_context::current_instance(viewer) else { return Ok(()) };
+    VIEWS.lock().insert(
+        viewer.to_string(),
+        View {
+            instance,
+            seq: NEXT_SEQ.fetch_add(1, AtomicOrdering::Relaxed),
+            viewer_name: viewer_name.to_string(),
+            target,
+            ender,
+            editable,
+            shadow,
+            pending: BTreeSet::new(),
+            changed: BTreeSet::new(),
+        },
+    );
+    listen(true);
+    Ok(())
+}
+
+/// Open a spectator mirror view: opens an editable view when the nodes allow it and the target is
+/// not exempt, or a read-only mirror otherwise. False, changing nothing, for an unknown target or
+/// a spectator watching itself.
+pub fn open_spectator(viewer: &str, viewer_name: &str, target_uuid: &str) -> bool {
+    let Some(info) = server::get_player_info(target_uuid) else {
+        return false;
+    };
+    if info.uuid == viewer {
+        return false;
+    }
+    let target = Target { uuid: info.uuid, name: info.name, online: true };
+    // `open_view`'s exemption gate: an exempt target is spectated only through the bypass, else the
+    // read-only mirror (the fallback). The edit node is read when the view opened.
+    let blocked = exempted(&target.uuid, false) && !allowed(viewer, BYPASS_INV);
+    let editable = allowed(viewer, VIEW_INV) && !blocked && allowed(viewer, EDIT_INV);
+    open(viewer, viewer_name, target, false, editable).is_ok()
+}
+
+/// Live target → viewer: the mirror slots of `changes` (wire slots of the inventory, or ender slots)
+/// that are in view, each set on the viewer's grid when it differs from the mirror copy.
+fn mirror_changes(target: &str, ender: bool, changes: &[InventorySlotChange], slot_of: impl Fn(usize) -> Option<usize>) {
+    let updates: Vec<(String, u64, Vec<GuiItem>)> = {
+        let mut views = VIEWS.lock();
+        let mut updates = Vec::new();
+        for (viewer, view) in views.iter_mut() {
+            if view.ender != ender || view.target.uuid != target {
+                continue;
+            }
+            let mut items = Vec::new();
+            for change in changes {
+                let Some(slot) = usize::try_from(change.slot).ok().and_then(&slot_of) else {
+                    continue;
+                };
+                if slot < view.shadow.len() && view.shadow[slot] != change.after {
+                    view.shadow[slot] = change.after.clone();
+                    items.push(GuiItem { slot: slot as i32, stack: change.after.clone() });
+                }
+            }
+            if !items.is_empty() {
+                updates.push((viewer.clone(), view.instance, items));
+            }
+        }
+        updates
+    };
+    for (viewer, instance, items) in updates {
+        if gui_context::current_instance(&viewer) == Some(instance) {
+            for item in items {
+                gui::set_item(&viewer, &item);
+            }
+        }
+    }
+}
+
+/// `inventory-changed` for `target`: the inventory slots of `changes` (wire order) reach its viewers.
+pub fn inventory_changed(target: &str, changes: &[InventorySlotChange]) {
+    mirror_changes(target, false, changes, view_of_wire);
+}
+
+/// `ender-chest-changed` for `target`.
+pub fn ender_chest_changed(target: &str, changes: &[InventorySlotChange]) {
+    mirror_changes(target, true, changes, |slot| (slot < ENDER_VIEW_LEN).then_some(slot));
+}
+
+/// The `gui-click` answer for a click in `viewer`'s own view: true cancels it. Padding is refused on
+/// both kinds of view; a read-only view refuses everything that reaches the mirror (the top grid, and
+/// any own-slot click that is not pickup, swap or throw: quick-move, drag, double-click, clone), as
+/// the host's `click_allowed` did. An editable view also refuses a click on a mirror slot the online
+/// target has changed since the viewer last saw it: the click would act on a stale copy, and the
+/// target's change reaches the grid through its `inventory-changed`. Other viewers' clicks, and -999
+/// (drop outside), are not ours.
+pub fn cancels_click(viewer: &str, slot: i32, input: i32) -> bool {
+    let Some((ender, editable)) = VIEWS.lock().get(viewer).map(|v| (v.ender, v.editable)) else {
+        return false;
+    };
+    if slot == -999 {
+        return false;
+    }
+    if slot < 0 {
+        return true;
+    }
+    let len = view_len(ender) as i32;
+    let grid = rows(ender) * 9;
+    if slot >= len && slot < grid {
+        return true;
+    }
+    if editable {
+        // A click that reads or writes more than the clicked mirror slot — `PICKUP_ALL` scans the
+        // whole menu (`AbstractContainerMenu`), shift-click merges into several slots,
+        // quick-craft spreads the cursor — can act on the stale copy
+        // of a slot the online target changed since the last per-tick `inventory-changed` batch, and
+        // the write-through then keeps the target's value while the click engine already consumed the
+        // copy (a double-click collect would duplicate, a shift-click into the mirror or a drag would
+        // lose). Refuse the whole click before the engine runs, as the single-slot path does for the
+        // clicked slot: a refused click resyncs the viewer's menu and cursor from the backing grid,
+        // and the target's own values reach it through the next per-tick diff.
+        let multi_slot = multi_slot_click(input, slot, grid);
+        if multi_slot {
+            return mirror_diverged(viewer);
+        }
+        return slot < len && target_moved(viewer, slot as usize);
+    }
+    slot < grid || !matches!(input, CLICK_PICKUP | CLICK_SWAP | CLICK_THROW)
+}
+
+/// Clicks that can read or write mirror slots other than the clicked one. Quick-craft is included
+/// regardless of its start slot: a bottom-inventory start can still distribute onto the mirror.
+fn multi_slot_click(input: i32, slot: i32, grid: i32) -> bool {
+    input == CLICK_PICKUP_ALL || input == CLICK_QUICK_CRAFT || (input == CLICK_QUICK_MOVE && slot >= grid)
+}
+
+/// Whether the online target of `viewer`'s mirror changed any mirror slot since the viewer last saw
+/// it — the multi-slot form of [`target_moved`]. An offline target does not change under a view, and
+/// `pending` slots are the viewer's own offline edits (the target's value there is not staleness):
+/// both are ignored.
+fn mirror_diverged(viewer: &str) -> bool {
+    let (ender, target, shadow, pending) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return false;
+        };
+        (
+            view.ender,
+            view.target.clone(),
+            view.shadow.clone(),
+            view.pending.iter().copied().collect::<Vec<usize>>(),
+        )
+    };
+    if server::get_player_info(&target.uuid).is_none() {
+        return false;
+    }
+    diverged_slots(&shadow, &pending, &target, ender).is_some()
+}
+
+/// The mirror slots whose live value differs from the shadow copy, skipping `pending` slots (the
+/// viewer's own offline edits). `None` when nothing differs. Re-reading the live storage is a host
+/// call, so the shadow and pending list are passed in instead of locking `VIEWS` across it.
+fn diverged_slots(shadow: &[Vec<u8>], pending: &[usize], target: &Target, ender: bool) -> Option<Vec<usize>> {
+    let live = read_storage(&Target { online: true, ..target.clone() }, ender);
+    let slots: Vec<usize> = (0..shadow.len())
+        .filter(|&slot| !pending.contains(&slot) && live.get(slot) != Some(&shadow[slot]))
+        .collect();
+    (!slots.is_empty()).then_some(slots)
+}
+
+/// The `inventory-drag` answer for a drag in `viewer`'s own view: true cancels it. A drag commits in
+/// one batch at its end packet (`AbstractContainerMenu.doClick`,
+/// `AbstractContainerMenu`), so the per-addition refusals
+/// of [`cancels_click`] cannot stop it — the veto the click engine offers before any quick-craft
+/// write is this event. A drag that touches mirror slots of an editable view is refused when the
+/// mirror is stale, for the same reason a multi-slot click is: the distribution would write the stale
+/// copies of slots the target changed since the viewer last saw them, and the dropped write loses the
+/// dragged items. The ender view's own rows are all mirror slots.
+pub fn cancels_drag(viewer: &str, slots: &[i32]) -> bool {
+    let (editable, len) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return false;
+        };
+        (view.editable, view_len(view.ender) as i32)
+    };
+    if !editable {
+        // A read-only view refuses every drag that reaches the mirror, as `cancels_click` does for
+        // its quick-craft packets: the end packet itself carries slot -999, which that hook cannot
+        // refuse.
+        return slots.iter().any(|&slot| slot >= 0 && slot < len);
+    }
+    if !slots.iter().any(|&slot| slot >= 0 && slot < len) {
+        return false;
+    }
+    mirror_diverged(viewer)
+}
+
+/// `inventory-drag` event: cancel what [`cancels_drag`] refuses.
+pub fn on_inventory_drag(event: &mut InventoryDragEvent) -> bool {
+    if !matches_live_event(&event.player) {
+        return false;
+    }
+    let slots: Vec<i32> = event.new_items.iter().map(|(slot, _)| *slot).collect();
+    if cancels_drag(&event.player, &slots) {
+        event.cancelled = true;
+    }
+    true
+}
+
+/// `gui-click-applied` for `viewer`: its grid after an allowed click. An editable view writes the
+/// changed slots through; a read-only view puts its mirror back.
+pub fn grid_applied(viewer: &str, items: &[GuiItem]) {
+    apply_grid(viewer, items);
+}
+
+/// Diff the viewer's grid against the mirror copy. Grid slots past the mirror are not ours to keep:
+/// they are emptied.
+fn apply_grid(viewer: &str, items: &[GuiItem]) {
+    let (ender, editable, target, shadow, pending) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return;
+        };
+        (
+            view.ender,
+            view.editable,
+            view.target.clone(),
+            view.shadow.clone(),
+            view.pending.iter().copied().collect::<Vec<usize>>(),
+        )
+    };
+    let len = view_len(ender);
+    let mut grid = vec![Vec::new(); len];
+    let mut stray = Vec::new();
+    for item in items {
+        match usize::try_from(item.slot).ok().filter(|&slot| slot < len) {
+            Some(slot) => grid[slot] = item.stack.clone(),
+            None => stray.push(item.slot),
+        }
+    }
+    for slot in stray {
+        gui::set_item(viewer, &GuiItem { slot, stack: Vec::new() });
+    }
+    let changed: Vec<usize> = (0..len).filter(|&slot| grid[slot] != shadow[slot]).collect();
+    if !editable {
+        for slot in changed {
+            gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: shadow[slot].clone() });
+        }
+        return;
+    }
+    let online = server::get_player_info(&target.uuid).is_some();
+    // A slot the target changed since the viewer last saw it keeps the target's value: the viewer's
+    // stale change is dropped (`split_moved`), and its grid shows the live value.
+    let mut own = changed;
+    if online && !own.is_empty() {
+        let live = read_storage(&Target { online: true, ..target.clone() }, ender);
+        let (moved, rest) = split_moved(&own, &shadow, &live, &pending);
+        resync_moved(viewer, &moved, &live);
+        own = rest;
+    }
+    if own.is_empty() {
+        return;
+    }
+    if online {
+        let mut write: Vec<usize> = own.iter().chain(pending.iter()).copied().collect();
+        write.sort_unstable();
+        write.dedup();
+        write_live(&target.uuid, ender, &write, &grid);
+    }
+    let mut views = VIEWS.lock();
+    if let Some(view) = views.get_mut(viewer) {
+        for &slot in &own {
+            view.shadow[slot] = grid[slot].clone();
+            view.changed.insert(slot);
+        }
+        if online {
+            // `write_live` above received every pending slot as well as this edit's slots. They
+            // are no longer offline edits, so another online viewer may now open.
+            view.pending.clear();
+        } else {
+            view.pending.extend(own);
+        }
+    }
+}
+
+/// Split the viewer's changed mirror slots into `(moved, own)`. A slot is moved when the target's live
+/// value differs from the mirror copy: the target changed it since the viewer last saw it, so the
+/// viewer's value for it is stale. A `pending` slot (an offline edit not yet written) is the viewer's own
+/// change, whatever the target holds. The rest are the viewer's own changes.
+fn split_moved(changed: &[usize], shadow: &[Vec<u8>], live: &[Vec<u8>], pending: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    changed.iter().copied().partition(|&slot| !pending.contains(&slot) && live.get(slot) != Some(&shadow[slot]))
+}
+
+/// Show the target's live value on the viewer's grid for the mirror slots it changed since the viewer
+/// last saw them, and take that value as the viewer's mirror copy.
+fn resync_moved(viewer: &str, moved: &[usize], live: &[Vec<u8>]) {
+    if moved.is_empty() {
+        return;
+    }
+    let updates: Vec<GuiItem> = {
+        let mut views = VIEWS.lock();
+        let Some(view) = views.get_mut(viewer) else {
+            return;
+        };
+        moved
+            .iter()
+            .map(|&slot| {
+                view.shadow[slot] = live[slot].clone();
+                GuiItem { slot: slot as i32, stack: live[slot].clone() }
+            })
+            .collect()
+    };
+    for item in &updates {
+        gui::set_item(viewer, item);
+    }
+}
+
+/// Whether the online target changed mirror slot `slot` since `viewer` last saw it. An offline target
+/// does not change under a view, and a pending slot is the viewer's own offline edit: both false.
+fn target_moved(viewer: &str, slot: usize) -> bool {
+    let (ender, target, seen) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return false;
+        };
+        if view.pending.contains(&slot) {
+            return false;
+        }
+        (view.ender, view.target.clone(), view.shadow.get(slot).cloned().unwrap_or_default())
+    };
+    if server::get_player_info(&target.uuid).is_none() {
+        return false;
+    }
+    let live = read_storage(&Target { online: true, ..target }, ender);
+    live.get(slot) != Some(&seen)
+}
+
+/// `PlayerJoin` of `uuid`: the mirrors of that target, opened while it was offline, write their
+/// pending offline edits into the live inventory and switch to its live storage (see
+/// [`switch_to_live`]).
+pub fn target_joined(uuid: &str) {
+    let viewers: Vec<String> = VIEWS
+        .lock()
+        .iter()
+        .filter(|(_, view)| view.target.uuid == uuid && (!view.target.online || !view.pending.is_empty()))
+        .map(|(viewer, _)| viewer.clone())
+        .collect();
+    for viewer in viewers {
+        switch_to_live(&viewer);
+    }
+}
+
+/// Re-base an offline mirror on its target's live storage and apply the viewer's offline edits to
+/// it. `PlayerList.placeNewPlayer` loads the saved inventory into the player and initializes its
+/// menu before the join hook runs (`PlayerList`), and the
+/// joining client cannot act until the join tick ends, so writing the pending slots here is the
+/// earliest point where the target's live inventory loses the stack the viewer already took from
+/// the offline copy: deferring it to the viewer's next change or close leaves a second copy in the
+/// target's hands. The pending slots are then cleared, which releases the `(target, ender)`
+/// reservation; the view stays open and keeps its editability.
+fn switch_to_live(viewer: &str) {
+    let (ender, target, shadow, pending) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return;
+        };
+        (view.ender, view.target.clone(), view.shadow.clone(), view.pending.clone())
+    };
+    // The pending slots are the viewer's own offline edits. Write them through before re-reading so
+    // the copy below starts from the target's inventory with those edits already applied.
+    if !pending.is_empty() {
+        let slots: Vec<usize> = pending.iter().copied().collect();
+        write_live(&target.uuid, ender, &slots, &shadow);
+    }
+    let live = read_storage(&Target { online: true, ..target }, ender);
+    let (copy, shown) = refresh_copy(&shadow, &live, &BTreeSet::new());
+    {
+        let mut views = VIEWS.lock();
+        let Some(view) = views.get_mut(viewer) else {
+            return;
+        };
+        view.target.online = true;
+        view.shadow = copy.clone();
+        view.pending.clear();
+    }
+    for slot in shown {
+        gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+    }
+}
+
+/// Re-base a view on its target's storage when the target quits. The quit path saves the player
+/// before it dispatches the event and only removes it from the player list afterwards
+/// (`crates/server/src/server.rs:3189-3200`, `PlayerList`), so this live read is exactly
+/// what the save just wrote — reading `offline_storage` here would see the player still listed and
+/// answer an empty storage. Refreshing matters: a stale shadow could offer a stack the target no
+/// longer has, which the viewer would keep after flushing an already-empty slot.
+fn switch_to_offline(viewer: &str) {
+    let (ender, target, shadow, pending) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return;
+        };
+        (view.ender, view.target.clone(), view.shadow.clone(), view.pending.clone())
+    };
+    let saved = read_storage(&Target { online: true, ..target }, ender);
+    let (copy, shown) = refresh_copy(&shadow, &saved, &pending);
+    {
+        let mut views = VIEWS.lock();
+        let Some(view) = views.get_mut(viewer) else {
+            return;
+        };
+        view.target.online = false;
+        view.shadow = copy.clone();
+    }
+    for slot in shown {
+        gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+    }
+}
+
+/// The mirror copy of an offline target once it is online: the live storage, except the slots the viewer
+/// edited offline (`pending`), which keep the viewer's value until they are written through. Also returns
+/// the slots whose shown value changes, since the viewer sees the copy it had.
+fn refresh_copy(shadow: &[Vec<u8>], live: &[Vec<u8>], pending: &BTreeSet<usize>) -> (Vec<Vec<u8>>, Vec<usize>) {
+    let copy: Vec<Vec<u8>> = (0..shadow.len())
+        .map(|slot| {
+            if pending.contains(&slot) {
+                shadow[slot].clone()
+            } else {
+                live.get(slot).cloned().unwrap_or_default()
+            }
+        })
+        .collect();
+    let shown = (0..copy.len()).filter(|&slot| copy[slot] != shadow[slot]).collect();
+    (copy, shown)
+}
+
+/// Write mirror slots `slots` of `grid` into the online target's storage.
+fn write_live(target: &str, ender: bool, slots: &[usize], grid: &[Vec<u8>]) {
+    if ender {
+        let mut all = pad(inventory::ender_chest(target), ENDER_VIEW_LEN);
+        for &slot in slots {
+            all[slot] = grid[slot].clone();
+        }
+        inventory::set_ender_chest(target, &all);
+    } else {
+        for &slot in slots {
+            let stack = &grid[slot];
+            inventory::set_item(target, wire_of_view(slot) as u32, (!stack.is_empty()).then_some(stack.as_slice()));
+        }
+    }
+}
+
+/// Offline close: the slots the viewer changed while the target was offline, written over a fresh read of its
+/// playerdata. Writing the whole open-time mirror back would revert what another writer put in the file while the
+/// view was open (`/invgive`, `/invclear`) and the target's last changes before it left. False when the write fails.
+fn write_offline(view: &View) -> bool {
+    write_offline_slots(&view.target.uuid, view.ender, &view.shadow, &view.pending)
+}
+
+/// [`write_offline`] for the pending slots `pending` of the mirror `shadow`.
+fn write_offline_slots(target_uuid: &str, ender: bool, shadow: &[Vec<u8>], pending: &BTreeSet<usize>) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    let mut slots = pad(inventory::offline_storage(target_uuid, ender), view_len(ender));
+    for &slot in pending {
+        slots[slot] = shadow[slot].clone();
+    }
+    inventory::set_offline_storage(target_uuid, ender, &slots)
+}
+
+/// Remove a view before a replacement host call can dispatch its deferred close. Its accepted edits
+/// are already in `shadow`; flush those to the old target, never the replacement's grid.
+fn retire(viewer: &str) {
+    let previous = VIEWS.lock().remove(viewer);
+    if let Some(view) = previous {
+        finish_view(view);
+    }
+}
+
+/// Commit accepted edits before stop removes the viewers and drops their cursors. Guests receive
+/// no menu-close event after disable. The host still owns the windows and their cursors.
+pub fn flush_on_disable() {
+    let views = std::mem::take(&mut *VIEWS.lock());
+    for view in views.into_values() {
+        flush_pending(&view);
+    }
+}
+
+fn flush_pending(view: &View) {
+    if !view.editable || view.pending.is_empty() {
+        return;
+    }
+    if server::get_player_info(&view.target.uuid).is_some() {
+        let slots: Vec<usize> = view.pending.iter().copied().collect();
+        write_live(&view.target.uuid, view.ender, &slots, &view.shadow);
+    } else if !write_offline(view) {
+        log::log(log::Level::Warn, &format!("invsee: playerdata write failed for {}", view.target.name));
+    }
+}
+
+/// Flush one open view's pending edits to its target's storage now, keeping the view open. Runs before an
+/// external offline write ([`edit_offline`]) so that write starts from the viewer's edits.
+fn flush_view(viewer: &str) -> bool {
+    let (target, ender, shadow, pending, editable) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return true;
+        };
+        (view.target.clone(), view.ender, view.shadow.clone(), view.pending.clone(), view.editable)
+    };
+    if !editable || pending.is_empty() {
+        return true;
+    }
+    if server::get_player_info(&target.uuid).is_some() {
+        let slots: Vec<usize> = pending.iter().copied().collect();
+        write_live(&target.uuid, ender, &slots, &shadow);
+    } else if !write_offline_slots(&target.uuid, ender, &shadow, &pending) {
+        log::log(log::Level::Warn, &format!("invsee: playerdata write failed for {}", target.name));
+        // The edits stay pending: the external write cannot see them, and dropping them here would
+        // lose the viewer's stacks.
+        return false;
+    }
+    if let Some(view) = VIEWS.lock().get_mut(viewer) {
+        view.pending.clear();
+    }
+    true
+}
+
+/// Re-base an open mirror on its target's playerdata after an external offline write ([`edit_offline`]).
+/// The viewer sees the stacks the write added and the ones it removed, and the mirror copy no longer
+/// offers a stack the storage no longer holds (a take of it would duplicate the stack the write moved).
+fn rebase_offline(viewer: &str) {
+    let (target, ender, shadow) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return;
+        };
+        (view.target.clone(), view.ender, view.shadow.clone())
+    };
+    // A target that joined meanwhile is the live writer; [`switch_to_live`] owns that re-base.
+    if server::get_player_info(&target.uuid).is_some() {
+        return;
+    }
+    let live = pad(inventory::offline_storage(&target.uuid, ender), view_len(ender));
+    let (copy, shown) = refresh_copy(&shadow, &live, &BTreeSet::new());
+    {
+        let mut views = VIEWS.lock();
+        let Some(view) = views.get_mut(viewer) else {
+            return;
+        };
+        view.shadow = copy.clone();
+    }
+    for slot in shown {
+        gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+    }
+}
+
+/// The all-flushes-succeeded gate for [`edit_offline`], separated from the WIT calls so the failure
+/// ordering is testable: a failed flush leaves its view's `shadow`/`pending` untouched, and neither
+/// the external mutation nor any re-base may run (a re-base could replace the only in-memory copy of
+/// a pending stack with an empty storage read).
+fn edit_offline_checked<R>(
+    viewers: &[String],
+    mut flush: impl FnMut(&str) -> bool,
+    edit: impl FnOnce() -> R,
+    mut rebase: impl FnMut(&str),
+) -> Result<R, ()> {
+    for viewer in viewers {
+        if !flush(viewer) {
+            return Err(());
+        }
+    }
+    let out = edit();
+    for viewer in viewers {
+        rebase(viewer);
+    }
+    Ok(out)
+}
+
+/// Run an external offline write of the `(target, ender)` playerdata through the single-writer rule the
+/// mirrors keep: every open view of that storage flushes its pending offline edits before `edit` runs, and
+/// is re-based on the storage it wrote afterwards. Without this the external write reads a playerdata the
+/// viewer already changed — so a gift lands in a slot the viewer edited, and the next close or join writes
+/// the pending slot over it, destroying the stack — and the open mirror keeps showing stacks a clear
+/// removed, which the viewer can still take.
+///
+/// `Err(())` means a mirror could not save its pending edits. The caller must not run `edit`:
+/// offline give/clear must load, mutate, and save as one operation and never mutate after a failed
+/// load. The failed view keeps its pending stack for a later retry, and no view is re-based over it.
+/// Clone `source`'s full inventory (41 slots: 36 container + 4 armor + offhand) or
+/// ender chest (27 slots) into `dest`, handling all four online/offline combinations
+/// cleanly while flushing and rebasing any open InvSee mirrors.
+pub fn clone_storage(source: &Target, dest: &Target, ender: bool) -> Result<(), String> {
+    let slots = if source.online {
+        read_storage(source, ender)
+    } else {
+        edit_offline(&source.uuid, ender, || read_storage(source, ender))
+            .map_err(|()| format!("Could not flush open InvSee edits for {}.", source.name))?
+    };
+
+    if dest.online {
+        if ender {
+            inventory::set_ender_chest(&dest.uuid, &slots);
+        } else {
+            let mut all = inventory::get_contents(&dest.uuid);
+            if all.len() < 46 {
+                all.resize(46, Vec::new());
+            }
+            for (v, stack) in slots.into_iter().enumerate().take(INV_VIEW_LEN) {
+                all[wire_of_view(v)] = stack;
+            }
+            inventory::set_contents(&dest.uuid, &all);
+        }
+        Ok(())
+    } else {
+        let saved = edit_offline(&dest.uuid, ender, || {
+            inventory::set_offline_storage(&dest.uuid, ender, &slots)
+        })
+        .map_err(|()| format!("Could not save open InvSee edits for {}.", dest.name))?;
+        if saved {
+            Ok(())
+        } else {
+            Err(format!("Could not write offline storage for {}.", dest.name))
+        }
+    }
+}
+
+pub fn edit_offline<R>(target_uuid: &str, ender: bool, edit: impl FnOnce() -> R) -> Result<R, ()> {
+    let viewers: Vec<String> = VIEWS
+        .lock()
+        .iter()
+        .filter(|(_, view)| view.target.uuid == target_uuid && view.ender == ender)
+        .map(|(viewer, _)| viewer.clone())
+        .collect();
+    edit_offline_checked(&viewers, flush_view, edit, rebase_offline)
+}
+
+/// Flush a removed view's pending edits and append its close audit.
+fn finish_view(view: View) {
+    flush_pending(&view);
+    let changed = if view.changed.is_empty() {
+        "-".to_string()
+    } else {
+        view.changed.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(",")
+    };
+    let line = format!("{} {} {} {}\n", iso_utc(clock::now_millis()), view.viewer_name, view.target.name, changed);
+    if let Err(e) = storage::append_file(LOG_FILE, line.as_bytes()) {
+        log::log(log::Level::Warn, &format!("invsee: cannot append {LOG_FILE}: {e}"));
+    }
+    let no_views = VIEWS.lock().is_empty();
+    if no_views {
+        listen(false);
+    }
+}
+
+/// Clicks write through on `gui-click-applied`. Closing only flushes this
+/// instance's pending edits and audit; an empty close list is never a save.
+fn menu_closed(viewer: &str, instance: u64) {
+    let view = {
+        let mut views = VIEWS.lock();
+        if views.get(viewer).is_some_and(|v| v.instance == instance) {
+            views.remove(viewer)
+        } else {
+            None
+        }
+    };
+    if let Some(view) = view {
+        finish_view(view);
+    }
+}
+
+fn matches_live_event(viewer: &str) -> bool {
+    let Some(instance) = gui_context::event_instance() else { return false };
+    if !VIEWS.lock().get(viewer).is_some_and(|v| v.instance == instance) {
+        return false;
+    }
+    gui_context::current_instance(viewer) == Some(instance)
+}
+
+/// `PlayerQuitEvent` — the player's own mirror goes with them, and mirrors of that player become
+/// offline views. A stale viewer would answer a rejoined player's clicks in another plugin's free
+/// GUI as if they were mirror slots; a target snapshot left online would skip the join rebase and
+/// could release its offline reservation to a second viewer.
+///
+/// At most one view per `(target, ender)` in this guest's map may hold editable offline state.
+/// While the target was online every view was live-backed, so the extra mirrors are force-closed
+/// with a message (each of their clicks already wrote through; they have nothing pending to flush)
+/// and the kept view is re-based on the storage the quitting save wrote. Without this, both viewers
+/// would take the same pre-quit stack from their own shadow and both flush an emptied slot over one
+/// playerdata file.
+pub fn on_player_quit(player: &str) {
+    let view = VIEWS.lock().remove(player);
+    if let Some(view) = view {
+        finish_view(view);
+    }
+    for (viewer, view, writer) in close_extra_views(player) {
+        // The writer's `viewer_name` snapshot can be a uuid (the command sender's name field is not
+        // always a display name); the player list is authoritative while the writer is online.
+        let writer_name = server::get_player_info(&writer).map(|info| info.name).unwrap_or(writer);
+        let what = if view.ender { "el cofre de fin" } else { "el inventario" };
+        let message = format!(
+            "¡Se ha cerrado tu vista: {what} de {} ahora solo puede mirarlo {writer_name} porque el jugador se desconectó!",
+            view.target.name
+        );
+        server::send_chat(&ChatTarget::Player(viewer.clone()), &serde_json::json!({ "text": message }).to_string());
+        gui::close(&viewer);
+        finish_view(view);
+    }
+    let kept: Vec<String> = VIEWS
+        .lock()
+        .iter()
+        .filter(|(_, view)| view.target.uuid == player)
+        .map(|(viewer, _)| viewer.clone())
+        .collect();
+    for viewer in kept {
+        switch_to_offline(&viewer);
+    }
+}
+
+/// The target `player` quit: pick the one view per `(target, ender)` that may hold the offline
+/// storage — the earliest-opened editable view, else the earliest-opened — and remove every other
+/// view of the target so it can be closed. Returns `(viewer, view, writer uuid)` for each removed
+/// view; the writer is named in the close message.
+fn close_extra_views(player: &str) -> Vec<(String, View, String)> {
+    let mut views = VIEWS.lock();
+    let mut writers: BTreeMap<bool, (bool, u64, String)> = BTreeMap::new();
+    for (viewer, view) in views.iter() {
+        if view.target.uuid != player {
+            continue;
+        }
+        let better = match writers.get(&view.ender) {
+            Some((editable, seq, _)) => {
+                (view.editable && !*editable) || (view.editable == *editable && view.seq < *seq)
+            }
+            None => true,
+        };
+        if better {
+            writers.insert(view.ender, (view.editable, view.seq, viewer.clone()));
+        }
+    }
+    let keep: BTreeSet<&str> = writers.values().map(|(_, _, viewer)| viewer.as_str()).collect();
+    let removed: Vec<String> = views
+        .iter()
+        .filter(|(viewer, view)| view.target.uuid == player && !keep.contains(viewer.as_str()))
+        .map(|(viewer, _)| viewer.clone())
+        .collect();
+    removed
+        .into_iter()
+        .filter_map(|viewer| {
+            let view = views.remove(&viewer)?;
+            let writer = writers.get(&view.ender).map(|(_, _, writer)| writer.clone()).unwrap_or_default();
+            Some((viewer, view, writer))
+        })
+        .collect()
+}
+
+/// Register every handler a mirror needs; call from `on-enable` of the guest that owns the mirror
+/// commands. The per-tick diffs start muted and run only while a view is open.
+pub fn register_handlers() {
+    events::register(EventKind::GuiClick, Priority::Normal, false);
+    events::register(EventKind::MenuClose, Priority::Normal, false);
+    events::register(EventKind::PlayerQuit, Priority::Normal, false);
+    events::register(EventKind::InventoryDrag, Priority::Normal, false);
+    register_diff_handlers();
+}
+
+/// Register the three per-tick diff handlers only, for a guest that already routes `gui-click`,
+/// `menu-close` and `inventory-drag` (the UHC guest) and opens mirrors itself. Call from `on-enable`.
+pub fn register_diff_handlers() {
+    events::register(EventKind::GuiClickApplied, Priority::Normal, false);
+    events::register(EventKind::InventoryChanged, Priority::Normal, false);
+    events::register(EventKind::EnderChestChanged, Priority::Normal, false);
+    listen(false);
+}
+
+/// Mute or unmute the per-tick diffs: they run only while a view is open (`events.set-listening`).
+fn listen(on: bool) {
+    events::set_listening(EventKind::InventoryChanged, on);
+    events::set_listening(EventKind::EnderChestChanged, on);
+    events::set_listening(EventKind::GuiClickApplied, on);
+}
+
+/// `gui-click` event: cancel what [`cancels_click`] refuses.
+pub fn on_gui_click(event: &mut GuiClickEvent) -> bool {
+    if !matches!(event.kind, GuiKind::Free) || !matches_live_event(&event.player) {
+        return false;
+    }
+    if cancels_click(&event.player, event.slot, event.input) {
+        event.result = GuiClickResult::Cancel;
+    }
+    true
+}
+
+/// `gui-click-applied` event.
+pub fn on_gui_click_applied(event: &GuiClickAppliedEvent) {
+    if matches_live_event(&event.player) {
+        grid_applied(&event.player, &event.items);
+    }
+}
+
+/// `menu-close` event.
+pub fn on_menu_close(event: &MenuCloseEvent) {
+    if matches!(event.kind, GuiKind::Free) {
+        if let Some(instance) = gui_context::event_instance() {
+            menu_closed(&event.player, instance);
+        }
+    }
+}
+
+/// `inventory-changed` event.
+pub fn on_inventory_changed(event: &InventoryChangedEvent) {
+    inventory_changed(&event.player, &event.changes);
+}
+
+/// `ender-chest-changed` event.
+pub fn on_ender_chest_changed(event: &EnderChestChangedEvent) {
+    ender_chest_changed(&event.player, &event.changes);
+}
+
+/// `<ts>` for audit lines: UTC, second precision, `YYYY-MM-DDTHH:MM:SSZ`, from server epoch millis.
+pub fn iso_utc(millis: i64) -> String {
+    let secs = millis.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil_from_days (Howard Hinnant): days since 1970-01-01 → y/m/d.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_and_view_slots_round_trip() {
+        for view in 0..INV_VIEW_LEN {
+            let wire = wire_of_view(view);
+            assert_eq!(view_of_wire(wire), Some(view), "view {view} ↔ wire {wire}");
+        }
+        assert_eq!(view_of_wire(0), None, "crafting result is not mirrored");
+        assert_eq!(view_of_wire(4), None, "crafting grid is not mirrored");
+    }
+
+    #[test]
+    fn uuids_normalize_hyphenated_and_simple() {
+        let hyphen = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(normalize_uuid(hyphen).as_deref(), Some(hyphen));
+        assert_eq!(normalize_uuid("550E8400E29B41D4A716446655440000").as_deref(), Some(hyphen));
+        assert_eq!(normalize_uuid("Ana"), None);
+    }
+
+    #[test]
+    fn audit_timestamp_is_utc_iso() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(1_700_000_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    fn stack(id: u8) -> Vec<u8> {
+        vec![id]
+    }
+
+    #[test]
+    fn a_slot_the_target_moved_keeps_the_target_value_over_a_stale_viewer_change() {
+        // The viewer last saw slot 3 empty and put a dirt there; the target has since put a stone there.
+        // Slot 5 is a change the target did not touch.
+        let shadow = vec![Vec::new(); 41];
+        let mut live = shadow.clone();
+        live[3] = stack(1);
+        let (moved, own) = split_moved(&[3, 5], &shadow, &live, &[]);
+        assert_eq!(moved, vec![3], "the target's stone stands; the viewer's dirt for slot 3 is dropped");
+        assert_eq!(own, vec![5], "a slot the target did not touch is written as the viewer left it");
+    }
+
+    #[test]
+    fn an_untouched_mirror_writes_every_viewer_change() {
+        let shadow = vec![stack(1); 41];
+        let live = shadow.clone();
+        let (moved, own) = split_moved(&[0, 7], &shadow, &live, &[]);
+        assert!(moved.is_empty());
+        assert_eq!(own, vec![0, 7]);
+    }
+
+    #[test]
+    fn a_viewers_offline_edit_is_not_refused_by_the_targets_newer_value() {
+        // Slot 2 is pending: the viewer edited it while the target was offline, so the live value
+        // (the target's, from its join) is not a newer change to defer to.
+        let shadow = vec![stack(1); 4];
+        let mut live = shadow.clone();
+        live[2] = stack(9);
+        let (moved, own) = split_moved(&[2], &shadow, &live, &[2]);
+        assert!(moved.is_empty());
+        assert_eq!(own, vec![2]);
+    }
+
+    #[test]
+    fn an_offline_mirror_switching_to_live_keeps_the_viewers_offline_edits() {
+        let shadow = vec![stack(1); 4];
+        let live = vec![stack(2), stack(2), stack(9), Vec::new()];
+        // Slot 2 was edited offline by the viewer (pending): it keeps the viewer's stone.
+        let pending: BTreeSet<usize> = [2].into_iter().collect();
+        let (copy, shown) = refresh_copy(&shadow, &live, &pending);
+        assert_eq!(copy, vec![stack(2), stack(2), stack(1), Vec::new()]);
+        assert_eq!(shown, vec![0, 1, 3], "only the slots whose shown value changes are redrawn");
+    }
+
+    #[test]
+    fn every_bottom_started_multi_slot_click_is_staleness_guarded() {
+        assert!(multi_slot_click(CLICK_QUICK_MOVE, 81, 54));
+        assert!(multi_slot_click(CLICK_PICKUP_ALL, 81, 54));
+        assert!(multi_slot_click(CLICK_QUICK_CRAFT, 81, 54), "a bottom-started drag can reach the mirror");
+        assert!(!multi_slot_click(CLICK_QUICK_MOVE, 10, 54), "mirror-to-bottom shift-click reads only its source");
+        assert!(!multi_slot_click(CLICK_PICKUP, 81, 54));
+    }
+
+    #[test]
+    fn a_failed_offline_flush_aborts_the_edit_and_every_rebase() {
+        let viewers = vec!["saved".to_string(), "broken".to_string()];
+        // flush_view's failure leaves shadow/pending untouched; this pins the gate ordering around it.
+        let mut edited = false;
+        let mut rebased = false;
+        let result = edit_offline_checked(
+            &viewers,
+            |viewer| viewer != "broken",
+            || edited = true,
+            |_| rebased = true,
+        );
+        assert!(result.is_err(), "the failed flush rejects the external write");
+        assert!(!edited, "no give/clear mutation runs after a failed flush");
+        assert!(!rebased, "no re-base replaces the failed view's shadow, not even an earlier view's");
+        // The pending stack itself is proven end to end by plugin_invsee's
+        // `a_failed_offline_mirror_flush_aborts_invgive_and_keeps_the_pending_stack`.
+    }
+
+    #[test]
+    fn a_successful_offline_flush_runs_the_edit_then_rebases_every_view() {
+        let viewers = vec!["first".to_string(), "second".to_string()];
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let out = edit_offline_checked(
+            &viewers,
+            |viewer| {
+                calls.borrow_mut().push(format!("flush {viewer}"));
+                true
+            },
+            || {
+                calls.borrow_mut().push("edit".to_string());
+                7
+            },
+            |viewer| calls.borrow_mut().push(format!("rebase {viewer}")),
+        );
+        assert_eq!(out, Ok(7));
+        assert_eq!(
+            *calls.borrow(),
+            ["flush first", "flush second", "edit", "rebase first", "rebase second"],
+            "all flushes precede the mutation, and every re-base follows it"
+        );
+    }
+}

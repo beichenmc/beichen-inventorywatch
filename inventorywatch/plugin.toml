@@ -1,0 +1,75 @@
+# inventorywatch — Independent Rust/WASM inventory inspection plugin for BeichenMC.
+# Every command declares typed Brigadier arguments so Minecraft clients get
+# native player/item tab-completion and permission filtering.
+# The mirror views are read-only or live-editable by permission (`invseeplusplus.*`);
+# the audit goes to plugins/invsee/invsee.log, the overflow queue to
+# plugins/invsee/invsee-queue.txt.
+
+[[command]]
+name = "invsee"
+args = [{ name = "player", type = "player" }]
+
+[[command]]
+name = "inv"
+args = [{ name = "player", type = "player" }]
+
+[[command]]
+name = "endersee"
+args = [{ name = "player", type = "player" }]
+
+[[command]]
+name = "invgive"
+args = [
+    { name = "player", type = "player" },
+    { name = "item", type = "item", exec = true },
+    { name = "amount", type = "integer_range", min = 1 },
+]
+
+[[command]]
+name = "endergive"
+args = [
+    { name = "player", type = "player" },
+    { name = "item", type = "item", exec = true },
+    { name = "amount", type = "integer_range", min = 1 },
+]
+
+[[command]]
+name = "invclear"
+args = [
+    { name = "player", type = "player", exec = true },
+    { name = "item", type = "item" },
+]
+
+[[command]]
+name = "enderclear"
+args = [
+    { name = "player", type = "player", exec = true },
+    { name = "item", type = "item" },
+]
+
+[[command]]
+name = "invclone"
+args = [
+    { name = "source", type = "player", exec = true },
+    { name = "target", type = "player" },
+]
+
+[[command]]
+name = "enderclone"
+args = [
+    { name = "source", type = "player", exec = true },
+    { name = "target", type = "player" },
+]
+
+# InvSee++-compatible command permissions. The
+# parent is an inherited grant only when there is no explicit child verdict.
+[command-permissions]
+invsee = { node = "invseeplusplus.invsee.view", parent = "invseeplusplus.view" }
+inv = { node = "invseeplusplus.invsee.view", parent = "invseeplusplus.view" }
+endersee = { node = "invseeplusplus.endersee.view", parent = "invseeplusplus.view" }
+invgive = "invseeplusplus.give.inventory"
+endergive = "invseeplusplus.give.enderchest"
+invclear = "invseeplusplus.clear.inventory"
+enderclear = "invseeplusplus.clear.enderchest"
+invclone = "invseeplusplus.clone.inventory"
+enderclone = "invseeplusplus.clone.enderchest"

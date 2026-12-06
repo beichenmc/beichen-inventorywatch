@@ -1,0 +1,18 @@
+[package]
+name = "inventorywatch-core"
+description = "Independent Rust/WASM inventory mirror library for BeichenMC with InvSee++-compatible layout, permissions, and live/offline synchronization."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "inventorywatch_core"
+path = "src/lib.rs"
+
+[dependencies]
+# Component bindings (`beichenmc:plugin`) shared with every guest; the mirror calls the same WIT
+# functions the guest's own handlers receive events from.
+beichen-plugin-bindings.workspace = true
+parking_lot = "0.12"
+serde_json = "1"
