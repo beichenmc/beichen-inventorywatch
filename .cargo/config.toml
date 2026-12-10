@@ -9,3 +9,6 @@ git-fetch-with-cli = true
 # Keep host build-script/proc-macro compilation working on Windows GNU toolchains.
 [target.x86_64-pc-windows-gnu]
 linker = "gcc"
+
+[target.wasm32-wasip2]
+rustflags = ["-C", "link-arg=-zstack-size=131072"]

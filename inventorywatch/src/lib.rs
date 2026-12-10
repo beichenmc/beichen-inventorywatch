@@ -8,6 +8,8 @@
 //! Commands and permission nodes match InvSee++-compatible naming. For an online target the item math
 //! matches vanilla `Inventory.add` / matching-clear behaviour.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use beichen_plugin_bindings::bindings;
 
 use beichen_plugin_bindings::bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
@@ -27,6 +29,10 @@ const QUEUE_FILE: &str = "invsee-queue.txt";
 /// would lose the items: they stay in memory and every later drain retries the append before it
 /// reads the file, so a recovered disk hands them back to the normal join delivery.
 static REQUEUE: Mutex<String> = Mutex::new(String::new());
+
+/// Cached emptiness of the overflow queue (`QUEUE_FILE` + `REQUEUE`) so `PlayerJoin` skips
+/// `storage::read_file(QUEUE_FILE)` once the queue is known empty. Cleared on every `queue_add`.
+static INVGIVE_QUEUE_EMPTY: AtomicBool = AtomicBool::new(false);
 
 const DENIED: &str = "Denied access! You are not allowed to do this.";
 const NO_PLAYER: &str = "You must be a player to execute this command!";
@@ -285,6 +291,8 @@ fn queue_add(uuid: &str, item: &str, count: i32, ender: bool) {
     let line = queue_line(uuid, item, count, ender);
     if let Err(e) = storage::append_file(QUEUE_FILE, line.as_bytes()) {
         log::log(log::Level::Warn, &format!("invsee: cannot queue {item} for {uuid}: {e}"));
+    } else {
+        INVGIVE_QUEUE_EMPTY.store(false, Ordering::Relaxed);
     }
 }
 
@@ -365,6 +373,8 @@ fn drain(text: &str, uuid: &str, persist: impl FnOnce(&str) -> bool, mut deliver
 /// failed requeue append dropped the line after the queue without it was already persisted, losing
 /// the items. The retry runs before the file is read, so recovered storage delivers the kept-back
 /// lines through this drain's ordinary path.
+///
+/// Returns `true` when both the queue file and `requeue` are confirmed empty after this drain.
 fn drain_with(
     uuid: &str,
     requeue: &mut String,
@@ -372,26 +382,53 @@ fn drain_with(
     read_file: impl FnOnce() -> Option<String>,
     persist: impl FnOnce(&str) -> bool,
     deliver: impl FnMut(&str, i32, bool) -> i32,
-) {
+) -> bool {
     if !requeue.is_empty() && append(requeue).is_ok() {
         requeue.clear();
     }
     let Some(text) = read_file() else {
-        return;
+        return requeue.is_empty();
     };
-    let overflow = drain(&text, uuid, persist, deliver);
+    let mut persist_called = false;
+    let mut persisted_empty = false;
+    let overflow = drain(
+        &text,
+        uuid,
+        |rest| {
+            persist_called = true;
+            let ok = persist(rest);
+            if ok && rest.is_empty() {
+                persisted_empty = true;
+            }
+            ok
+        },
+        deliver,
+    );
     if overflow.is_empty() {
-        return;
+        if !requeue.is_empty() {
+            return false;
+        }
+        if persist_called {
+            return persisted_empty;
+        }
+        return !text.lines().any(|l| {
+            let mut parts = l.trim().split_whitespace();
+            parts.next().is_some() && parts.next().is_some() && parts.next().is_some()
+        });
     }
     if append(&overflow).is_err() {
         // The queue without these stacks is already persisted, so dropping the lines here loses
         // items. Keep them in memory: the next drain retries the append before reading the file.
         requeue.push_str(&overflow);
     }
+    false
 }
 
 /// `PlayerJoin`: hand the joining player their queued stacks; what still does not fit stays queued.
 fn drain_queue(uuid: &str) {
+    if INVGIVE_QUEUE_EMPTY.load(Ordering::Relaxed) {
+        return;
+    }
     // Work on a copy of the memory requeue and write the outcome back at the end: the storage calls
     // can re-enter the guest, and this mutex is not reentrant.
     let mut requeue = REQUEUE.lock().clone();
@@ -402,7 +439,7 @@ fn drain_queue(uuid: &str) {
             Err(())
         }
     };
-    drain_with(
+    let empty = drain_with(
         uuid,
         &mut requeue,
         append,
@@ -410,7 +447,9 @@ fn drain_queue(uuid: &str) {
         persist_queue,
         |item, count, ender| deliver_stack(uuid, item, count, ender),
     );
+    let now_empty = empty && requeue.is_empty();
     *REQUEUE.lock() = requeue;
+    INVGIVE_QUEUE_EMPTY.store(now_empty, Ordering::Relaxed);
 }
 
 struct InventoryWatch;
@@ -701,5 +740,48 @@ mod tests {
         );
         assert!(overflow.is_empty());
         assert_eq!(persisted.borrow().as_str(), format!("{OTHER} minecraft:diamond 9 ender\n").as_str());
+    }
+
+    #[test]
+    fn drain_with_reports_emptiness_accurately() {
+        let mut req = String::new();
+        // Missing file + empty requeue -> confirmed empty.
+        assert!(drain_with(ME, &mut req, |_| Ok(()), || None, |_| true, |_, _, _| 0));
+        // Another player's line remains -> NOT empty.
+        assert!(!drain_with(
+            ME,
+            &mut req,
+            |_| Ok(()),
+            || Some(format!("{OTHER} minecraft:dirt 1\n")),
+            |_| true,
+            |_, _, _| 0,
+        ));
+        // Last line delivered and persisted empty -> confirmed empty.
+        assert!(drain_with(
+            ME,
+            &mut req,
+            |_| Ok(()),
+            || Some(format!("{ME} minecraft:stone 1\n")),
+            |rest| rest.is_empty(),
+            |_, _, _| 0,
+        ));
+        // Persist failed -> NOT empty.
+        assert!(!drain_with(
+            ME,
+            &mut req,
+            |_| Ok(()),
+            || Some(format!("{ME} minecraft:stone 1\n")),
+            |_| false,
+            |_, _, _| 0,
+        ));
+        // Overflow requeued -> NOT empty.
+        assert!(!drain_with(
+            ME,
+            &mut req,
+            |_| Ok(()),
+            || Some(format!("{ME} minecraft:stone 64\n")),
+            |_| true,
+            |_, _, _| 4,
+        ));
     }
 }

@@ -37,7 +37,7 @@
 //! plugin's data directory (`-` for a view-only session).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{
     self, EnderChestChangedEvent, EventKind, GuiClickAppliedEvent, GuiClickEvent, GuiClickResult, InventoryChangedEvent,
@@ -121,6 +121,10 @@ static VIEWS: Mutex<BTreeMap<String, View>> = Mutex::new(BTreeMap::new());
 
 /// Monotonic open order for [`View::seq`].
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this guest registered `GuiClick`, `MenuClose`, and `InventoryDrag` exclusively for
+/// mirror views (`register_handlers`) vs sharing them with other GUIs (`register_diff_handlers`).
+static OWNS_GUI_EVENTS: AtomicBool = AtomicBool::new(false);
 
 fn view_len(ender: bool) -> usize {
     if ender { ENDER_VIEW_LEN } else { INV_VIEW_LEN }
@@ -1015,12 +1019,13 @@ fn close_extra_views(player: &str) -> Vec<(String, View, String)> {
 }
 
 /// Register every handler a mirror needs; call from `on-enable` of the guest that owns the mirror
-/// commands. The per-tick diffs start muted and run only while a view is open.
+/// commands. All mirror GUI and per-tick diff handlers start muted and run only while a view is open.
 pub fn register_handlers() {
     events::register(EventKind::GuiClick, Priority::Normal, false);
     events::register(EventKind::MenuClose, Priority::Normal, false);
     events::register(EventKind::PlayerQuit, Priority::Normal, false);
     events::register(EventKind::InventoryDrag, Priority::Normal, false);
+    OWNS_GUI_EVENTS.store(true, AtomicOrdering::Relaxed);
     register_diff_handlers();
 }
 
@@ -1033,11 +1038,16 @@ pub fn register_diff_handlers() {
     listen(false);
 }
 
-/// Mute or unmute the per-tick diffs: they run only while a view is open (`events.set-listening`).
+/// Mute or unmute mirror handlers: they run only while a view is open (`events.set-listening`).
 fn listen(on: bool) {
     events::set_listening(EventKind::InventoryChanged, on);
     events::set_listening(EventKind::EnderChestChanged, on);
     events::set_listening(EventKind::GuiClickApplied, on);
+    if OWNS_GUI_EVENTS.load(AtomicOrdering::Relaxed) {
+        events::set_listening(EventKind::GuiClick, on);
+        events::set_listening(EventKind::MenuClose, on);
+        events::set_listening(EventKind::InventoryDrag, on);
+    }
 }
 
 /// `gui-click` event: cancel what [`cancels_click`] refuses.
