@@ -4,7 +4,7 @@ members = ["inventorywatch", "core"]
 default-members = ["inventorywatch"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "MIT"
 publish = false
