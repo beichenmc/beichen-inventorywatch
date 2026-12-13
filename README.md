@@ -2,7 +2,7 @@
 
 Independent Rust/WASM inventory inspection plugin for BeichenMC with InvSee++-compatible commands/config/layout.
 
-Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.4.1` (MC 26.4)** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
 
 ## Build
 

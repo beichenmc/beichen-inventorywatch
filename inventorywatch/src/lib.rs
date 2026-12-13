@@ -2,7 +2,7 @@
 //!
 //! `/invsee <player>` and `/endersee <player>` open the mirror views of `inventorywatch-core`. The
 //! `/invgive`, `/endergive`, `/invclear`, `/enderclear`, `/invclone`, and `/enderclone` commands
-//! support online, offline, and never-joined targets, plus an overflow queue
+//! support online and offline targets, plus an overflow queue
 //! (`invsee-queue.txt`) delivered on next login.
 //!
 //! Commands and permission nodes match InvSee++-compatible naming. For an online target the item math
@@ -53,8 +53,51 @@ fn reply(sender: &CommandSender, text: &str) {
     server::send_chat(&target, text);
 }
 
+/// What a command label does, however it was spelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchAction {
+    Open,
+    Give,
+    Clear,
+    Clone,
+}
+
+/// Every declared label of a command family: the canonical root and each alias
+/// (`/isee`, `/inventorysee`, the `i`/`inventory`/`e`/`enderchest` prefixes on
+/// give/clear/clone) map to the same action, so dispatch, tab-completion and
+/// permissions cannot drift between spellings. Matching is case-insensitive.
+fn classify(label: &str) -> Option<(WatchAction, bool)> {
+    Some(match label.to_ascii_lowercase().as_str() {
+        "invsee" | "inv" | "isee" | "inventorysee" => (WatchAction::Open, false),
+        "endersee" | "esee" | "enderchestsee" => (WatchAction::Open, true),
+        "invgive" | "igive" | "inventorygive" => (WatchAction::Give, false),
+        "endergive" | "egive" | "enderchestgive" => (WatchAction::Give, true),
+        "invclear" | "iclear" | "inventoryclear" => (WatchAction::Clear, false),
+        "enderclear" | "eclear" | "enderchestclear" => (WatchAction::Clear, true),
+        "invclone" | "iclone" | "inventoryclone" => (WatchAction::Clone, false),
+        "enderclone" | "eclone" | "enderchestclone" => (WatchAction::Clone, true),
+        _ => return None,
+    })
+}
+
+/// The permission nodes gating a family — the same nodes every alias carries in
+/// the manifest — so tab-completion is refused to exactly the senders the
+/// command itself refuses.
+fn action_nodes(action: WatchAction, ender: bool) -> &'static [&'static str] {
+    match (action, ender) {
+        (WatchAction::Open, false) => mirror::VIEW_INV,
+        (WatchAction::Open, true) => mirror::VIEW_ENDER,
+        (WatchAction::Give, false) => mirror::GIVE_INV,
+        (WatchAction::Give, true) => mirror::GIVE_ENDER,
+        (WatchAction::Clear, false) => mirror::CLEAR_INV,
+        (WatchAction::Clear, true) => mirror::CLEAR_ENDER,
+        (WatchAction::Clone, false) => mirror::CLONE_INV,
+        (WatchAction::Clone, true) => mirror::CLONE_ENDER,
+    }
+}
+
 /// The `/invsee <username|uuid>` and `/endersee <username|uuid>` body.
-fn open_command(sender: &CommandSender, args: &[String], ender: bool) {
+fn open_command(sender: &CommandSender, label: &str, args: &[String], ender: bool) {
     let Some((viewer, viewer_name)) = actor_of(sender) else {
         return reply(sender, NO_PLAYER);
     };
@@ -67,11 +110,13 @@ fn open_command(sender: &CommandSender, args: &[String], ender: bool) {
         return reply(sender, DENIED);
     }
     let Some(arg) = args.first() else {
-        return reply(sender, if ender { "Usage: /endersee <player>" } else { "Usage: /invsee <player>" });
+        return reply(sender, &format!("Usage: /{label} <player>"));
     };
-    let target = mirror::resolve_target(arg);
+    let Some(target) = mirror::resolve_target(arg) else {
+        return reply(sender, &format!("Player not found: {arg}"));
+    };
     if !ender && target.uuid == viewer {
-        return reply(sender, "¡No puedes usar /invsee contigo mismo!");
+        return reply(sender, &format!("You cannot use /{label} on yourself!"));
     }
     // `invseeplusplus.exempt.*` on an online target refuses everyone without the bypass.
     if target.online && mirror::exempted(&target.uuid, ender) && !mirror::allowed(&viewer, bypass_nodes) {
@@ -84,14 +129,14 @@ fn open_command(sender: &CommandSender, args: &[String], ender: bool) {
 }
 
 /// `/invgive <player> <item type> [amount]` and `/endergive <player> <item type> [amount]`.
-fn give_command(sender: &CommandSender, args: &[String], ender: bool) {
+fn give_command(sender: &CommandSender, label: &str, args: &[String], ender: bool) {
     let actor = actor_of(sender);
     let node = if ender { mirror::GIVE_ENDER } else { mirror::GIVE_INV };
     if actor.as_ref().is_some_and(|(uuid, _)| !mirror::allowed(uuid, node)) {
         return reply(sender, DENIED);
     }
     let (Some(arg), Some(token)) = (args.first(), args.get(1)) else {
-        return reply(sender, "Usage: /invgive <player> <item> [amount]");
+        return reply(sender, &format!("Usage: /{label} <player> <item> [amount]"));
     };
     let count = args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(1).max(1);
     // `<item type>` is a bare or namespaced registry id; the addon takes no component syntax.
@@ -99,7 +144,9 @@ fn give_command(sender: &CommandSender, args: &[String], ender: bool) {
     let Some(stack) = inventory::make_item(&item, count) else {
         return reply(sender, &format!("unknown item {item}"));
     };
-    let target = mirror::resolve_target(arg);
+    let Some(target) = mirror::resolve_target(arg) else {
+        return reply(sender, &format!("Player not found: {arg}"));
+    };
     // `invseeplusplus.exempt.*` on an online target refuses everyone without the bypass — the same check
     // `/invsee` and `/endersee` apply.
     if let Some((actor_uuid, _)) = actor.as_ref() {
@@ -142,40 +189,30 @@ fn give_command(sender: &CommandSender, args: &[String], ender: bool) {
 }
 
 /// `/invclone <from> [to]` and `/enderclone <from> [to]`.
-fn clone_command(sender: &CommandSender, args: &[String], ender: bool) {
+fn clone_command(sender: &CommandSender, label: &str, args: &[String], ender: bool) {
     let actor = actor_of(sender);
     let node = if ender { mirror::CLONE_ENDER } else { mirror::CLONE_INV };
     if actor.as_ref().is_some_and(|(uuid, _)| !mirror::allowed(uuid, node)) {
         return reply(sender, DENIED);
     }
     let Some(from_arg) = args.first() else {
-        return reply(
-            sender,
-            if ender {
-                "Usage: /enderclone <source> [target]"
-            } else {
-                "Usage: /invclone <source> [target]"
-            },
-        );
+        return reply(sender, &format!("Usage: /{label} <source> [target]"));
     };
     let to_arg = match args.get(1) {
         Some(arg) => arg.as_str(),
         None => match actor.as_ref() {
             Some((uuid, _)) => uuid.as_str(),
             None => {
-                return reply(
-                    sender,
-                    if ender {
-                        "Usage: /enderclone <source> <target>"
-                    } else {
-                        "Usage: /invclone <source> <target>"
-                    },
-                );
+                return reply(sender, &format!("Usage: /{label} <source> <target>"));
             }
         },
     };
-    let source = mirror::resolve_target(from_arg);
-    let dest = mirror::resolve_target(to_arg);
+    let Some(source) = mirror::resolve_target(from_arg) else {
+        return reply(sender, &format!("Player not found: {from_arg}"));
+    };
+    let Some(dest) = mirror::resolve_target(to_arg) else {
+        return reply(sender, &format!("Player not found: {to_arg}"));
+    };
     if source.uuid == dest.uuid {
         return reply(sender, "Source and target cannot be the same player.");
     }
@@ -197,17 +234,19 @@ fn clone_command(sender: &CommandSender, args: &[String], ender: bool) {
 }
 
 /// `/invclear <player> [item type]` and `/enderclear <player> [item type]`.
-fn clear_command(sender: &CommandSender, args: &[String], ender: bool) {
+fn clear_command(sender: &CommandSender, label: &str, args: &[String], ender: bool) {
     let actor = actor_of(sender);
     let node = if ender { mirror::CLEAR_ENDER } else { mirror::CLEAR_INV };
     if actor.as_ref().is_some_and(|(uuid, _)| !mirror::allowed(uuid, node)) {
         return reply(sender, DENIED);
     }
     let Some(arg) = args.first() else {
-        return reply(sender, "Usage: /invclear <player> [item]");
+        return reply(sender, &format!("Usage: /{label} <player> [item]"));
     };
     let filter = args.get(1).map(|token| qualified(token));
-    let target = mirror::resolve_target(arg);
+    let Some(target) = mirror::resolve_target(arg) else {
+        return reply(sender, &format!("Player not found: {arg}"));
+    };
     // `invseeplusplus.exempt.*` on an online target refuses everyone without the bypass, as in `give_command`.
     if let Some((actor_uuid, _)) = actor.as_ref() {
         let bypass_nodes = if ender { mirror::BYPASS_ENDER } else { mirror::BYPASS_INV };
@@ -505,30 +544,40 @@ impl Guest for InventoryWatch {
     }
 
     fn on_command(sender: CommandSender, name: String, args: Vec<String>) -> bool {
-        match name.as_str() {
-            "invsee" | "inv" => open_command(&sender, &args, false),
-            "endersee" => open_command(&sender, &args, true),
-            "invgive" => give_command(&sender, &args, false),
-            "endergive" => give_command(&sender, &args, true),
-            "invclear" => clear_command(&sender, &args, false),
-            "enderclear" => clear_command(&sender, &args, true),
-            "invclone" => clone_command(&sender, &args, false),
-            "enderclone" => clone_command(&sender, &args, true),
-            _ => return false,
+        let label = name.to_ascii_lowercase();
+        let Some((action, ender)) = classify(&label) else {
+            return false;
+        };
+        match action {
+            WatchAction::Open => open_command(&sender, &label, &args, ender),
+            WatchAction::Give => give_command(&sender, &label, &args, ender),
+            WatchAction::Clear => clear_command(&sender, &label, &args, ender),
+            WatchAction::Clone => clone_command(&sender, &label, &args, ender),
         }
         true
     }
 
-    fn on_tab_complete(_sender: CommandSender, label: String, args: Vec<String>) -> Vec<String> {
+    fn on_tab_complete(sender: CommandSender, label: String, args: Vec<String>) -> Vec<String> {
+        let label = label.to_ascii_lowercase();
+        let Some((action, ender)) = classify(&label) else {
+            return Vec::new();
+        };
+        // Denied senders get no suggestions: the same nodes the command itself
+        // checks, for every spelling of the command. The console may complete.
+        if matches!(sender.kind, SenderKind::Player) {
+            let Some((uuid, _)) = actor_of(&sender) else {
+                return Vec::new();
+            };
+            if !mirror::allowed(&uuid, action_nodes(action, ender)) {
+                return Vec::new();
+            }
+        }
         let Some(typed) = args.last() else {
             return Vec::new();
         };
-        let wants_player = match label.to_ascii_lowercase().as_str() {
-            "invsee" | "inv" | "endersee" | "invgive" | "endergive" | "invclear" | "enderclear" => {
-                args.len() == 1
-            }
-            "invclone" | "enderclone" => args.len() == 1 || args.len() == 2,
-            _ => false,
+        let wants_player = match action {
+            WatchAction::Clone => args.len() == 1 || args.len() == 2,
+            _ => args.len() == 1,
         };
         if !wants_player {
             return Vec::new();
@@ -783,5 +832,52 @@ mod tests {
             |_| true,
             |_, _, _| 4,
         ));
+    }
+
+    /// Every alias must dispatch to the same action (and ender flag) as its
+    /// canonical root, whatever the case — `/isee` is `/invsee`, `/egive` is
+    /// `/endergive`, and so on. A spelling missing here would fall through
+    /// `on_command` unhandled even if the manifest declared it.
+    #[test]
+    fn every_alias_classifies_like_its_canonical_root() {
+        let families: &[(&[&str], WatchAction, bool)] = &[
+            (&["invsee", "inv", "isee", "inventorysee"], WatchAction::Open, false),
+            (&["endersee", "esee", "enderchestsee"], WatchAction::Open, true),
+            (&["invgive", "igive", "inventorygive"], WatchAction::Give, false),
+            (&["endergive", "egive", "enderchestgive"], WatchAction::Give, true),
+            (&["invclear", "iclear", "inventoryclear"], WatchAction::Clear, false),
+            (&["enderclear", "eclear", "enderchestclear"], WatchAction::Clear, true),
+            (&["invclone", "iclone", "inventoryclone"], WatchAction::Clone, false),
+            (&["enderclone", "eclone", "enderchestclone"], WatchAction::Clone, true),
+        ];
+        for (labels, action, ender) in families {
+            for label in *labels {
+                assert_eq!(classify(label), Some((*action, *ender)), "{label}");
+                assert_eq!(
+                    classify(&label.to_ascii_uppercase()),
+                    Some((*action, *ender)),
+                    "{label} in upper case"
+                );
+            }
+        }
+        // Near-misses are not commands: a bare prefix must not open anything.
+        for label in ["i", "e", "inventory", "enderchest", "invsee2", "invse", ""] {
+            assert_eq!(classify(label), None, "{label:?}");
+        }
+    }
+
+    /// Tab-completion gates on the same nodes as execution, per family: an
+    /// alias must not widen or narrow who may complete. `action_nodes` is the
+    /// single mapping both paths read, so pinning it pins both.
+    #[test]
+    fn action_nodes_match_the_command_permission_nodes() {
+        assert_eq!(action_nodes(WatchAction::Open, false), mirror::VIEW_INV);
+        assert_eq!(action_nodes(WatchAction::Open, true), mirror::VIEW_ENDER);
+        assert_eq!(action_nodes(WatchAction::Give, false), mirror::GIVE_INV);
+        assert_eq!(action_nodes(WatchAction::Give, true), mirror::GIVE_ENDER);
+        assert_eq!(action_nodes(WatchAction::Clear, false), mirror::CLEAR_INV);
+        assert_eq!(action_nodes(WatchAction::Clear, true), mirror::CLEAR_ENDER);
+        assert_eq!(action_nodes(WatchAction::Clone, false), mirror::CLONE_INV);
+        assert_eq!(action_nodes(WatchAction::Clone, true), mirror::CLONE_ENDER);
     }
 }

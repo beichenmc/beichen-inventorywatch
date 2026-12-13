@@ -4,6 +4,10 @@
 # The mirror views are read-only or live-editable by permission (`invseeplusplus.*`);
 # the audit goes to plugins/invsee/invsee.log, the overflow queue to
 # plugins/invsee/invsee-queue.txt.
+#
+# Each family declares every spelling (canonical root plus aliases): the guest
+# classifies all of them onto the same action, argument shape and permission
+# node, so an alias can never drift from its canonical command.
 
 [[command]]
 name = "invsee"
@@ -14,11 +18,43 @@ name = "inv"
 args = [{ name = "player", type = "player" }]
 
 [[command]]
+name = "isee"
+args = [{ name = "player", type = "player" }]
+
+[[command]]
+name = "inventorysee"
+args = [{ name = "player", type = "player" }]
+
+[[command]]
 name = "endersee"
 args = [{ name = "player", type = "player" }]
 
 [[command]]
+name = "esee"
+args = [{ name = "player", type = "player" }]
+
+[[command]]
+name = "enderchestsee"
+args = [{ name = "player", type = "player" }]
+
+[[command]]
 name = "invgive"
+args = [
+    { name = "player", type = "player" },
+    { name = "item", type = "item", exec = true },
+    { name = "amount", type = "integer_range", min = 1 },
+]
+
+[[command]]
+name = "igive"
+args = [
+    { name = "player", type = "player" },
+    { name = "item", type = "item", exec = true },
+    { name = "amount", type = "integer_range", min = 1 },
+]
+
+[[command]]
+name = "inventorygive"
 args = [
     { name = "player", type = "player" },
     { name = "item", type = "item", exec = true },
@@ -34,7 +70,37 @@ args = [
 ]
 
 [[command]]
+name = "egive"
+args = [
+    { name = "player", type = "player" },
+    { name = "item", type = "item", exec = true },
+    { name = "amount", type = "integer_range", min = 1 },
+]
+
+[[command]]
+name = "enderchestgive"
+args = [
+    { name = "player", type = "player" },
+    { name = "item", type = "item", exec = true },
+    { name = "amount", type = "integer_range", min = 1 },
+]
+
+[[command]]
 name = "invclear"
+args = [
+    { name = "player", type = "player", exec = true },
+    { name = "item", type = "item" },
+]
+
+[[command]]
+name = "iclear"
+args = [
+    { name = "player", type = "player", exec = true },
+    { name = "item", type = "item" },
+]
+
+[[command]]
+name = "inventoryclear"
 args = [
     { name = "player", type = "player", exec = true },
     { name = "item", type = "item" },
@@ -48,7 +114,35 @@ args = [
 ]
 
 [[command]]
+name = "eclear"
+args = [
+    { name = "player", type = "player", exec = true },
+    { name = "item", type = "item" },
+]
+
+[[command]]
+name = "enderchestclear"
+args = [
+    { name = "player", type = "player", exec = true },
+    { name = "item", type = "item" },
+]
+
+[[command]]
 name = "invclone"
+args = [
+    { name = "source", type = "player", exec = true },
+    { name = "target", type = "player" },
+]
+
+[[command]]
+name = "iclone"
+args = [
+    { name = "source", type = "player", exec = true },
+    { name = "target", type = "player" },
+]
+
+[[command]]
+name = "inventoryclone"
 args = [
     { name = "source", type = "player", exec = true },
     { name = "target", type = "player" },
@@ -61,15 +155,45 @@ args = [
     { name = "target", type = "player" },
 ]
 
+[[command]]
+name = "eclone"
+args = [
+    { name = "source", type = "player", exec = true },
+    { name = "target", type = "player" },
+]
+
+[[command]]
+name = "enderchestclone"
+args = [
+    { name = "source", type = "player", exec = true },
+    { name = "target", type = "player" },
+]
+
 # InvSee++-compatible command permissions. The
 # parent is an inherited grant only when there is no explicit child verdict.
 [command-permissions]
 invsee = { node = "invseeplusplus.invsee.view", parent = "invseeplusplus.view" }
 inv = { node = "invseeplusplus.invsee.view", parent = "invseeplusplus.view" }
+isee = { node = "invseeplusplus.invsee.view", parent = "invseeplusplus.view" }
+inventorysee = { node = "invseeplusplus.invsee.view", parent = "invseeplusplus.view" }
 endersee = { node = "invseeplusplus.endersee.view", parent = "invseeplusplus.view" }
+esee = { node = "invseeplusplus.endersee.view", parent = "invseeplusplus.view" }
+enderchestsee = { node = "invseeplusplus.endersee.view", parent = "invseeplusplus.view" }
 invgive = "invseeplusplus.give.inventory"
+igive = "invseeplusplus.give.inventory"
+inventorygive = "invseeplusplus.give.inventory"
 endergive = "invseeplusplus.give.enderchest"
+egive = "invseeplusplus.give.enderchest"
+enderchestgive = "invseeplusplus.give.enderchest"
 invclear = "invseeplusplus.clear.inventory"
+iclear = "invseeplusplus.clear.inventory"
+inventoryclear = "invseeplusplus.clear.inventory"
 enderclear = "invseeplusplus.clear.enderchest"
+eclear = "invseeplusplus.clear.enderchest"
+enderchestclear = "invseeplusplus.clear.enderchest"
 invclone = "invseeplusplus.clone.inventory"
+iclone = "invseeplusplus.clone.inventory"
+inventoryclone = "invseeplusplus.clone.inventory"
 enderclone = "invseeplusplus.clone.enderchest"
+eclone = "invseeplusplus.clone.enderchest"
+enderchestclone = "invseeplusplus.clone.enderchest"

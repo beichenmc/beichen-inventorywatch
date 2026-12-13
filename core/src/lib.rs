@@ -25,6 +25,16 @@
 //! [`edit_offline`]: the open mirrors of that `(target, ender)` storage flush their pending edits
 //! first, and are re-based on what the write left, so the two writers cannot overwrite each other.
 //!
+//! A write from *another* guest (an inventory rollback replacing the target's playerdata while a
+//! mirror is open) has no such handshake. Each view therefore keeps a `base` snapshot — the storage
+//! as last agreed — beside its `shadow`: an offline edit batch first three-way-rebases the mirror
+//! against the storage as it now stands ([`rebase_offline_shadow`]), and every flush (join, close,
+//! pre-edit) writes only pending slots the outside world has not changed since `base`
+//! ([`flushable_slots`]). A slot changed both here and outside is a conflict: the outside value
+//! stands, the viewer's pending edit for it is dropped, and the viewer is told — pending edits
+//! never silently overwrite replaced data, and a stack the outside restored is not written over
+//! with the empty slot the viewer took it from.
+//!
 //! Layout (InvSee++-compatible 6-row grid): mirror slots 0..=35 are the container slots (hotbar
 //! first, `Inventory.items` order), 36..=39 the armour boots→helmet, 40 the offhand, 41..=53 locked
 //! padding. The ender view mirrors the 27 `EnderItems` slots. `get-contents` is in wire order (hotbar
@@ -88,7 +98,7 @@ const CLICK_QUICK_CRAFT: i32 = 5;
 const CLICK_PICKUP_ALL: i32 = 6;
 
 /// Who a view mirrors.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     /// Hyphenated lowercase UUID.
     pub uuid: String,
@@ -109,6 +119,10 @@ struct View {
     editable: bool,
     /// The mirror as the viewer sees it (view order, empty = air).
     shadow: Vec<Vec<u8>>,
+    /// The target's storage as last agreed with this view (view order): the value at open, after
+    /// each re-base, and after each flush. Compared against the storage found at the next edit or
+    /// flush, it reveals writes this guest did not make (see the module doc).
+    base: Vec<Vec<u8>>,
     /// Slots the viewer changed while the target was offline; written through when it is online.
     pending: BTreeSet<usize>,
     /// Changed mirror slots for the close audit.
@@ -186,16 +200,32 @@ pub fn exempted(target_uuid: &str, ender: bool) -> bool {
     nodes.iter().any(|node| player::explicit_permission(target_uuid, node) == Some(true))
 }
 
-/// `/invsee`-style target: an online player by name or uuid, else a uuid, else an offline name (its
-/// offline-mode UUID, which is where `<world>/players/data/` stores an unknown player).
-pub fn resolve_target(arg: &str) -> Target {
-    if let Some(info) = server::get_player_info(arg) {
-        return Target { uuid: info.uuid, name: info.name, online: true };
+/// Resolve an `/invsee`-style target: online player -> known offline player -> strict UUID,
+/// returning `None` for unknown offline names instead of fabricating an offline-mode UUID.
+fn resolve_target_with(
+    arg: &str,
+    online_lookup: impl FnOnce(&str) -> Option<(String, String)>,
+    offline_lookup: impl FnOnce(&str) -> Option<(String, String)>,
+) -> Option<Target> {
+    if let Some((uuid, name)) = online_lookup(arg) {
+        return Some(Target { uuid, name, online: true });
     }
-    match normalize_uuid(arg) {
-        Some(uuid) => Target { name: uuid.replace('-', ""), uuid, online: false },
-        None => Target { uuid: server::offline_uuid(arg), name: arg.to_string(), online: false },
+    if let Some((uuid, name)) = offline_lookup(arg) {
+        return Some(Target { uuid, name, online: false });
     }
+    let uuid = normalize_uuid(arg)?;
+    Some(Target { name: uuid.replace('-', ""), uuid, online: false })
+}
+
+/// `/invsee`-style target: an online player by name or UUID, else a known offline player from the
+/// host (`player::offline_player`), else a strict UUID spelling. Unknown offline names return
+/// `None` instead of fabricating an offline-mode UUID.
+pub fn resolve_target(arg: &str) -> Option<Target> {
+    resolve_target_with(
+        arg,
+        |a| server::get_player_info(a).map(|info| (info.uuid, info.name)),
+        player::offline_player,
+    )
 }
 
 fn pad(mut slots: Vec<Vec<u8>>, len: usize) -> Vec<Vec<u8>> {
@@ -252,8 +282,8 @@ pub fn open(viewer: &str, viewer_name: &str, mut target: Target, ender: bool, ed
                 && view.ender == ender
                 && (!target.online || !view.pending.is_empty())
         }) {
-            let what = if ender { "el cofre de fin" } else { "el inventario" };
-            return Err(format!("¡{what} de {} ya está siendo visto por {}!", target.name, view.viewer_name));
+            let what = if ender { "ender chest" } else { "inventory" };
+            return Err(format!("{}'s {what} is already being viewed by {}!", target.name, view.viewer_name));
         }
     }
     retire(viewer);
@@ -277,6 +307,7 @@ pub fn open(viewer: &str, viewer_name: &str, mut target: Target, ender: bool, ed
             target,
             ender,
             editable,
+            base: shadow.clone(),
             shadow,
             pending: BTreeSet::new(),
             changed: BTreeSet::new(),
@@ -396,10 +427,12 @@ fn multi_slot_click(input: i32, slot: i32, grid: i32) -> bool {
     input == CLICK_PICKUP_ALL || input == CLICK_QUICK_CRAFT || (input == CLICK_QUICK_MOVE && slot >= grid)
 }
 
-/// Whether the online target of `viewer`'s mirror changed any mirror slot since the viewer last saw
-/// it — the multi-slot form of [`target_moved`]. An offline target does not change under a view, and
-/// `pending` slots are the viewer's own offline edits (the target's value there is not staleness):
-/// both are ignored.
+/// Whether the target of `viewer`'s mirror changed any mirror slot since the viewer last saw
+/// it — the multi-slot form of [`target_moved`]. `pending` slots are the viewer's own offline
+/// edits (the target's value there is not staleness) and are ignored. Offline, an outside
+/// replacement (a rollback) changed the storage without any event reaching this guest: the
+/// divergence is detected here, the mirror is re-based on the spot ([`resync_offline`]) so the
+/// refusal is one-shot, and the click is still refused.
 fn mirror_diverged(viewer: &str) -> bool {
     let (ender, target, shadow, pending) = {
         let views = VIEWS.lock();
@@ -414,20 +447,79 @@ fn mirror_diverged(viewer: &str) -> bool {
         )
     };
     if server::get_player_info(&target.uuid).is_none() {
-        return false;
+        return !resync_offline(viewer).is_empty();
     }
-    diverged_slots(&shadow, &pending, &target, ender).is_some()
+    diverged_slots(&shadow, &pending, &target, ender, true).is_some()
 }
 
-/// The mirror slots whose live value differs from the shadow copy, skipping `pending` slots (the
-/// viewer's own offline edits). `None` when nothing differs. Re-reading the live storage is a host
-/// call, so the shadow and pending list are passed in instead of locking `VIEWS` across it.
-fn diverged_slots(shadow: &[Vec<u8>], pending: &[usize], target: &Target, ender: bool) -> Option<Vec<usize>> {
-    let live = read_storage(&Target { online: true, ..target.clone() }, ender);
+/// The mirror slots whose current storage value differs from the shadow copy, skipping `pending`
+/// slots (the viewer's own offline edits). `None` when nothing differs. Re-reading the storage is
+/// a host call, so the shadow and pending list are passed in instead of locking `VIEWS` across it.
+fn diverged_slots(
+    shadow: &[Vec<u8>],
+    pending: &[usize],
+    target: &Target,
+    ender: bool,
+    online: bool,
+) -> Option<Vec<usize>> {
+    let live = read_storage(&Target { online, ..target.clone() }, ender);
     let slots: Vec<usize> = (0..shadow.len())
         .filter(|&slot| !pending.contains(&slot) && live.get(slot) != Some(&shadow[slot]))
         .collect();
     (!slots.is_empty()).then_some(slots)
+}
+
+/// Update `shadow` and `base` for non-pending slots whose stored value in `current` diverged from
+/// `shadow`. Pending slots keep both their `shadow` and their original `base` so an external
+/// rollback on a pending slot is still detected as a conflict on close or join flush.
+fn apply_resync_offline(
+    shadow: &mut [Vec<u8>],
+    base: &mut [Vec<u8>],
+    pending: &BTreeSet<usize>,
+    current: &[Vec<u8>],
+) -> Vec<usize> {
+    let slots: Vec<usize> = (0..shadow.len())
+        .filter(|&slot| !pending.contains(&slot) && current.get(slot) != Some(&shadow[slot]))
+        .collect();
+    for &slot in &slots {
+        let value = current.get(slot).cloned().unwrap_or_default();
+        shadow[slot] = value.clone();
+        if let Some(agreed) = base.get_mut(slot) {
+            *agreed = value;
+        }
+    }
+    slots
+}
+
+/// Re-base `viewer`'s offline mirror on the target's playerdata as it stands, if an outside
+/// write changed slots this view did not edit: those slots take the stored value (shadow,
+/// grid, and `base` — the stored value is the new agreed state), and the diverged slots are
+/// returned. One bounded read; pending slots keep the viewer's edits and their original `base`
+/// (their conflict is settled at the next edit batch or flush). No divergence, no writes and no
+/// redraws.
+fn resync_offline(viewer: &str) -> Vec<usize> {
+    let (ender, target) = {
+        let views = VIEWS.lock();
+        let Some(view) = views.get(viewer) else {
+            return Vec::new();
+        };
+        (view.ender, view.target.clone())
+    };
+    let current = read_storage(&Target { online: false, ..target }, ender);
+    let slots = {
+        let mut views = VIEWS.lock();
+        let Some(view) = views.get_mut(viewer) else {
+            return Vec::new();
+        };
+        apply_resync_offline(&mut view.shadow, &mut view.base, &view.pending, &current)
+    };
+    for &slot in &slots {
+        gui::set_item(
+            viewer,
+            &GuiItem { slot: slot as i32, stack: current.get(slot).cloned().unwrap_or_default() },
+        );
+    }
+    slots
 }
 
 /// The `inventory-drag` answer for a drag in `viewer`'s own view: true cancels it. A drag commits in
@@ -479,7 +571,7 @@ pub fn grid_applied(viewer: &str, items: &[GuiItem]) {
 /// Diff the viewer's grid against the mirror copy. Grid slots past the mirror are not ours to keep:
 /// they are emptied.
 fn apply_grid(viewer: &str, items: &[GuiItem]) {
-    let (ender, editable, target, shadow, pending) = {
+    let (ender, editable, target, shadow, base, pending) = {
         let views = VIEWS.lock();
         let Some(view) = views.get(viewer) else {
             return;
@@ -489,6 +581,7 @@ fn apply_grid(viewer: &str, items: &[GuiItem]) {
             view.editable,
             view.target.clone(),
             view.shadow.clone(),
+            view.base.clone(),
             view.pending.iter().copied().collect::<Vec<usize>>(),
         )
     };
@@ -520,6 +613,33 @@ fn apply_grid(viewer: &str, items: &[GuiItem]) {
         let (moved, rest) = split_moved(&own, &shadow, &live, &pending);
         resync_moved(viewer, &moved, &live);
         own = rest;
+    } else if !online && (!own.is_empty() || !pending.is_empty()) {
+        // Offline: nobody notifies this guest when another guest replaces the target's
+        // playerdata (a rollback). One bounded read per edit batch detects it: the mirror
+        // three-way-rebases on the storage as it stands before this batch applies, so a
+        // stale take cannot keep offering a stack the replacement removed, and a slot
+        // changed both sides keeps the outside value with the conflict reported.
+        let current = read_storage(&Target { online: false, ..target.clone() }, ender);
+        let pending_set: BTreeSet<usize> = pending.iter().copied().collect();
+        let reb = rebase_offline_shadow(&shadow, &base, &current, &pending_set, &own, &grid);
+        let conflicts = reb.conflicts.len();
+        {
+            let mut views = VIEWS.lock();
+            if let Some(view) = views.get_mut(viewer) {
+                view.shadow = reb.shadow.clone();
+                view.base = current.clone();
+                for slot in &reb.conflicts {
+                    view.pending.remove(slot);
+                }
+            }
+        }
+        for slot in &reb.resync {
+            gui::set_item(viewer, &GuiItem { slot: *slot as i32, stack: reb.shadow[*slot].clone() });
+        }
+        if conflicts > 0 {
+            warn_conflicts(viewer, conflicts);
+        }
+        own = reb.accepted;
     }
     if own.is_empty() {
         return;
@@ -554,6 +674,115 @@ fn split_moved(changed: &[usize], shadow: &[Vec<u8>], live: &[Vec<u8>], pending:
     changed.iter().copied().partition(|&slot| !pending.contains(&slot) && live.get(slot) != Some(&shadow[slot]))
 }
 
+/// Partition pending offline writes by whether the storage moved under them. A pending slot may be
+/// written when the current storage still equals `base` (nobody outside this guest touched it) or
+/// already equals the viewer's `shadow` (the outside write converged on the viewer's value, so
+/// writing it changes nothing). Any other current value is an outside change this view never saw —
+/// the slot is dropped, never overwritten. Returns `(write, dropped)`.
+fn flushable_slots(
+    base: &[Vec<u8>],
+    current: &[Vec<u8>],
+    shadow: &[Vec<u8>],
+    pending: &BTreeSet<usize>,
+) -> (Vec<usize>, Vec<usize>) {
+    pending.iter().copied().partition(|&slot| {
+        let now = current.get(slot);
+        now == base.get(slot) || now == shadow.get(slot)
+    })
+}
+
+/// The outcome of [`rebase_offline_shadow`].
+struct OfflineRebase {
+    /// The mirror copy with outside changes taken over (conflicted and untouched slots).
+    shadow: Vec<Vec<u8>>,
+    /// This batch's edited slots that may still be applied on the rebased mirror.
+    accepted: Vec<usize>,
+    /// Slots changed both here and outside: the outside value stands.
+    conflicts: Vec<usize>,
+    /// Slots whose shown grid value is now wrong and must be redrawn from `shadow`.
+    resync: Vec<usize>,
+}
+
+/// Three-way rebase of an offline mirror on the storage as it now stands, run before a batch of
+/// the viewer's edits is applied. `base` is the last agreed storage, `shadow` the viewer's copy
+/// (pending slots already diverge from `base` by the viewer's offline edits), `current` a fresh
+/// read, `own` this batch's changed slots and `grid` the grid after the click. A slot the outside
+/// changed (`current != base`) takes the outside value when the viewer did not change it, and is
+/// a conflict — outside value stands, viewer's edit dropped — when the viewer did and the two
+/// values differ. Slots the outside did not touch behave exactly as before.
+fn rebase_offline_shadow(
+    shadow: &[Vec<u8>],
+    base: &[Vec<u8>],
+    current: &[Vec<u8>],
+    pending: &BTreeSet<usize>,
+    own: &[usize],
+    grid: &[Vec<u8>],
+) -> OfflineRebase {
+    let empty: &[u8] = &[];
+    let mut rebased = shadow.to_vec();
+    let mut accepted = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut resync = Vec::new();
+    for slot in 0..shadow.len() {
+        let now = current.get(slot).map_or(empty, Vec::as_slice);
+        let agreed = base.get(slot).map_or(empty, Vec::as_slice);
+        if now == agreed {
+            if own.contains(&slot) {
+                accepted.push(slot);
+            }
+            continue;
+        }
+        let viewer_value: &[u8] = if own.contains(&slot) {
+            grid.get(slot).map_or(empty, Vec::as_slice)
+        } else {
+            shadow[slot].as_slice()
+        };
+        if now == viewer_value {
+            // Both sides arrived at the same stack: no conflict, nothing to redraw.
+            if own.contains(&slot) {
+                accepted.push(slot);
+            }
+            continue;
+        }
+        rebased[slot] = now.to_vec();
+        if pending.contains(&slot) || own.contains(&slot) {
+            conflicts.push(slot);
+        }
+        if grid.get(slot).map_or(empty, Vec::as_slice) != now {
+            resync.push(slot);
+        }
+    }
+    OfflineRebase { shadow: rebased, accepted, conflicts, resync }
+}
+
+/// Log-viewer-side counterpart of [`warn_conflicts`] for flushes at close, where no viewer
+/// remains to warn: dropped slots are named so the loss is auditable, never silent.
+fn log_conflicts(target_name: &str, dropped: &[usize]) {
+    if !dropped.is_empty() {
+        log::log(
+            log::Level::Warn,
+            &format!(
+                "invsee: dropped {} conflicting edit(s) for {} on slots {:?} (kept current value)",
+                dropped.len(),
+                target_name,
+                dropped
+            ),
+        );
+    }
+}
+
+/// Tell a viewer that `count` of its offline edits lost to a newer outside value (a rollback or
+/// another guest's write replaced the storage under the open mirror).
+fn warn_conflicts(viewer: &str, count: usize) {
+    let message = format!(
+        "{count} edit(s) conflicted with the player's current data: kept the current value and discarded your edit."
+    );
+    server::send_chat(
+        &ChatTarget::Player(viewer.to_string()),
+        &serde_json::json!({ "text": message }).to_string(),
+    );
+}
+
 /// Show the target's live value on the viewer's grid for the mirror slots it changed since the viewer
 /// last saw them, and take that value as the viewer's mirror copy.
 fn resync_moved(viewer: &str, moved: &[usize], live: &[Vec<u8>]) {
@@ -578,8 +807,9 @@ fn resync_moved(viewer: &str, moved: &[usize], live: &[Vec<u8>]) {
     }
 }
 
-/// Whether the online target changed mirror slot `slot` since `viewer` last saw it. An offline target
-/// does not change under a view, and a pending slot is the viewer's own offline edit: both false.
+/// Whether the target changed mirror slot `slot` since `viewer` last saw it. A pending slot is
+/// the viewer's own offline edit: false. Offline, an outside replacement is detected the same
+/// way ([`resync_offline`] re-bases the mirror first, so the refusal is one-shot).
 fn target_moved(viewer: &str, slot: usize) -> bool {
     let (ender, target, seen) = {
         let views = VIEWS.lock();
@@ -592,7 +822,7 @@ fn target_moved(viewer: &str, slot: usize) -> bool {
         (view.ender, view.target.clone(), view.shadow.get(slot).cloned().unwrap_or_default())
     };
     if server::get_player_info(&target.uuid).is_none() {
-        return false;
+        return resync_offline(viewer).contains(&slot);
     }
     let live = read_storage(&Target { online: true, ..target }, ender);
     live.get(slot) != Some(&seen)
@@ -622,21 +852,36 @@ pub fn target_joined(uuid: &str) {
 /// target's hands. The pending slots are then cleared, which releases the `(target, ender)`
 /// reservation; the view stays open and keeps its editability.
 fn switch_to_live(viewer: &str) {
-    let (ender, target, shadow, pending) = {
+    let (ender, target, shadow, base, pending) = {
         let views = VIEWS.lock();
         let Some(view) = views.get(viewer) else {
             return;
         };
-        (view.ender, view.target.clone(), view.shadow.clone(), view.pending.clone())
+        (
+            view.ender,
+            view.target.clone(),
+            view.shadow.clone(),
+            view.base.clone(),
+            view.pending.clone(),
+        )
     };
-    // The pending slots are the viewer's own offline edits. Write them through before re-reading so
-    // the copy below starts from the target's inventory with those edits already applied.
-    if !pending.is_empty() {
-        let slots: Vec<usize> = pending.iter().copied().collect();
-        write_live(&target.uuid, ender, &slots, &shadow);
+    // Read the just-loaded live storage first and partition the pending slots against `base`:
+    // another guest may have replaced the playerdata while the mirror was open (a rollback), and
+    // those slots must not be overwritten with the viewer's stale edits — the outside value
+    // stands and the conflict is reported. Clean slots write through exactly as before, so the
+    // copy below starts from the target's inventory with those edits already applied; building
+    // the post-write storage locally keeps this at one read.
+    let target = Target { online: true, ..target };
+    let live = read_storage(&target, ender);
+    let (write, dropped) = flushable_slots(&base, &live, &shadow, &pending);
+    if !write.is_empty() {
+        write_live(&target.uuid, ender, &write, &shadow);
     }
-    let live = read_storage(&Target { online: true, ..target }, ender);
-    let (copy, shown) = refresh_copy(&shadow, &live, &BTreeSet::new());
+    let mut post = live;
+    for &slot in &write {
+        post[slot] = shadow[slot].clone();
+    }
+    let (copy, shown) = refresh_copy(&shadow, &post, &BTreeSet::new());
     {
         let mut views = VIEWS.lock();
         let Some(view) = views.get_mut(viewer) else {
@@ -644,10 +889,14 @@ fn switch_to_live(viewer: &str) {
         };
         view.target.online = true;
         view.shadow = copy.clone();
+        view.base = post;
         view.pending.clear();
     }
     for slot in shown {
         gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+    }
+    if !dropped.is_empty() {
+        warn_conflicts(viewer, dropped.len());
     }
 }
 
@@ -674,6 +923,9 @@ fn switch_to_offline(viewer: &str) {
         };
         view.target.online = false;
         view.shadow = copy.clone();
+        // The quit save is the new agreed storage; pending slots diverge from it by the
+        // viewer's edits alone, which is exactly what the next conflict check compares.
+        view.base = saved;
     }
     for slot in shown {
         gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
@@ -715,21 +967,35 @@ fn write_live(target: &str, ender: bool, slots: &[usize], grid: &[Vec<u8>]) {
 
 /// Offline close: the slots the viewer changed while the target was offline, written over a fresh read of its
 /// playerdata. Writing the whole open-time mirror back would revert what another writer put in the file while the
-/// view was open (`/invgive`, `/invclear`) and the target's last changes before it left. False when the write fails.
-fn write_offline(view: &View) -> bool {
-    write_offline_slots(&view.target.uuid, view.ender, &view.shadow, &view.pending)
+/// view was open (`/invgive`, `/invclear`) and the target's last changes before it left. Pending
+/// slots an outside writer changed since `base` are dropped instead of written (see
+/// [`flushable_slots`]); the returned conflicts are for the caller's log line. False when the write fails.
+fn write_offline(view: &View) -> (bool, Vec<usize>) {
+    write_offline_slots(&view.target.uuid, view.ender, &view.shadow, &view.base, &view.pending)
 }
 
-/// [`write_offline`] for the pending slots `pending` of the mirror `shadow`.
-fn write_offline_slots(target_uuid: &str, ender: bool, shadow: &[Vec<u8>], pending: &BTreeSet<usize>) -> bool {
+/// [`write_offline`] for the pending slots `pending` of the mirror `shadow` against the agreed
+/// `base`. Returns `(saved, dropped)`: dropped slots keep the value the fresh read found, and
+/// when nothing is safely writable the file is not touched at all (no save, no churn).
+fn write_offline_slots(
+    target_uuid: &str,
+    ender: bool,
+    shadow: &[Vec<u8>],
+    base: &[Vec<u8>],
+    pending: &BTreeSet<usize>,
+) -> (bool, Vec<usize>) {
     if pending.is_empty() {
-        return true;
+        return (true, Vec::new());
     }
     let mut slots = pad(inventory::offline_storage(target_uuid, ender), view_len(ender));
-    for &slot in pending {
+    let (write, dropped) = flushable_slots(base, &slots, shadow, pending);
+    if write.is_empty() {
+        return (true, dropped);
+    }
+    for &slot in &write {
         slots[slot] = shadow[slot].clone();
     }
-    inventory::set_offline_storage(target_uuid, ender, &slots)
+    (inventory::set_offline_storage(target_uuid, ender, &slots), dropped)
 }
 
 /// Remove a view before a replacement host call can dispatch its deferred close. Its accepted edits
@@ -757,20 +1023,31 @@ fn flush_pending(view: &View) {
     if server::get_player_info(&view.target.uuid).is_some() {
         let slots: Vec<usize> = view.pending.iter().copied().collect();
         write_live(&view.target.uuid, view.ender, &slots, &view.shadow);
-    } else if !write_offline(view) {
-        log::log(log::Level::Warn, &format!("invsee: playerdata write failed for {}", view.target.name));
+    } else {
+        let (saved, dropped) = write_offline(view);
+        if !saved {
+            log::log(log::Level::Warn, &format!("invsee: playerdata write failed for {}", view.target.name));
+        }
+        log_conflicts(&view.target.name, &dropped);
     }
 }
 
 /// Flush one open view's pending edits to its target's storage now, keeping the view open. Runs before an
 /// external offline write ([`edit_offline`]) so that write starts from the viewer's edits.
 fn flush_view(viewer: &str) -> bool {
-    let (target, ender, shadow, pending, editable) = {
+    let (target, ender, shadow, base, pending, editable) = {
         let views = VIEWS.lock();
         let Some(view) = views.get(viewer) else {
             return true;
         };
-        (view.target.clone(), view.ender, view.shadow.clone(), view.pending.clone(), view.editable)
+        (
+            view.target.clone(),
+            view.ender,
+            view.shadow.clone(),
+            view.base.clone(),
+            view.pending.clone(),
+            view.editable,
+        )
     };
     if !editable || pending.is_empty() {
         return true;
@@ -778,11 +1055,18 @@ fn flush_view(viewer: &str) -> bool {
     if server::get_player_info(&target.uuid).is_some() {
         let slots: Vec<usize> = pending.iter().copied().collect();
         write_live(&target.uuid, ender, &slots, &shadow);
-    } else if !write_offline_slots(&target.uuid, ender, &shadow, &pending) {
-        log::log(log::Level::Warn, &format!("invsee: playerdata write failed for {}", target.name));
-        // The edits stay pending: the external write cannot see them, and dropping them here would
-        // lose the viewer's stacks.
-        return false;
+    } else {
+        let (saved, dropped) = write_offline_slots(&target.uuid, ender, &shadow, &base, &pending);
+        if !saved {
+            log::log(log::Level::Warn, &format!("invsee: playerdata write failed for {}", target.name));
+            // The edits stay pending: the external write cannot see them, and dropping them here would
+            // lose the viewer's stacks.
+            return false;
+        }
+        log_conflicts(&target.name, &dropped);
+        // Dropped slots keep their (stale) shadow value until [`rebase_offline`] runs right
+        // after the external write this flush precedes, which re-bases the mirror on the
+        // storage actually standing — dropped viewer values included nowhere.
     }
     if let Some(view) = VIEWS.lock().get_mut(viewer) {
         view.pending.clear();
@@ -813,6 +1097,7 @@ fn rebase_offline(viewer: &str) {
             return;
         };
         view.shadow = copy.clone();
+        view.base = live;
     }
     for slot in shown {
         gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
@@ -961,9 +1246,9 @@ pub fn on_player_quit(player: &str) {
         // The writer's `viewer_name` snapshot can be a uuid (the command sender's name field is not
         // always a display name); the player list is authoritative while the writer is online.
         let writer_name = server::get_player_info(&writer).map(|info| info.name).unwrap_or(writer);
-        let what = if view.ender { "el cofre de fin" } else { "el inventario" };
+        let what = if view.ender { "ender chest" } else { "inventory" };
         let message = format!(
-            "¡Se ha cerrado tu vista: {what} de {} ahora solo puede mirarlo {writer_name} porque el jugador se desconectó!",
+            "Your view was closed: {}'s {what} can now only be viewed by {writer_name} because the player disconnected!",
             view.target.name
         );
         server::send_chat(&ChatTarget::Player(viewer.clone()), &serde_json::json!({ "text": message }).to_string());
@@ -1233,5 +1518,151 @@ mod tests {
             ["flush first", "flush second", "edit", "rebase first", "rebase second"],
             "all flushes precede the mutation, and every re-base follows it"
         );
+    }
+
+    fn slots(changes: &[(usize, u8)]) -> Vec<Vec<u8>> {
+        let mut v = vec![Vec::new(); 8];
+        for &(slot, id) in changes {
+            v[slot] = stack(id);
+        }
+        v
+    }
+
+    #[test]
+    fn rollback_replacing_a_slot_the_viewer_took_drops_the_pending_write() {
+        // The plausible stale-mirror interleaving: the viewer took the sword from slot 5
+        // offline (pending empty slot), then a rollback replaced the playerdata with an
+        // older backup where slot 5 holds a diamond. Flushing the pending empty slot would
+        // silently overwrite the diamond; slot 6 was untouched outside and still flushes.
+        let base = slots(&[(5, 1), (6, 3)]);
+        let shadow = slots(&[(6, 3)]); // slot 5 taken: empty in the mirror
+        let current = slots(&[(5, 2), (6, 3)]); // rollback: diamond in slot 5
+        let pending: BTreeSet<usize> = [5, 6].into_iter().collect();
+        let (write, dropped) = flushable_slots(&base, &current, &shadow, &pending);
+        assert_eq!(dropped, vec![5], "the replaced slot is never overwritten with the stale empty");
+        assert_eq!(write, vec![6], "slots the outside world did not touch still flush");
+    }
+
+    #[test]
+    fn a_pending_write_converged_with_the_outside_value_still_flushes() {
+        // The outside write put exactly what the viewer put: writing it is a no-op overlay.
+        let base = slots(&[]);
+        let shadow = slots(&[(2, 7)]);
+        let current = slots(&[(2, 7)]);
+        let pending: BTreeSet<usize> = [2].into_iter().collect();
+        let (write, dropped) = flushable_slots(&base, &current, &shadow, &pending);
+        assert_eq!(write, vec![2]);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn rebase_takes_outside_changes_and_drops_conflicting_pending_edits() {
+        // Same rollback as above, seen at the viewer's next edit batch: slot 5 conflicts
+        // (taken here, diamond outside), slot 3 changed only outside (rebased silently),
+        // slot 7 is this batch's clean own edit.
+        let base = slots(&[(5, 1)]);
+        let shadow = slots(&[]); // viewer took slot 5's sword offline
+        let current = slots(&[(3, 4), (5, 2)]);
+        let mut grid = shadow.clone();
+        grid[7] = stack(9);
+        let pending: BTreeSet<usize> = [5].into_iter().collect();
+        let reb = rebase_offline_shadow(&shadow, &base, &current, &pending, &[7], &grid);
+        assert_eq!(reb.conflicts, vec![5]);
+        assert_eq!(reb.accepted, vec![7]);
+        assert_eq!(reb.shadow[5], stack(2), "the outside diamond stands over the stale take");
+        assert_eq!(reb.shadow[3], stack(4), "the untouched outside change is taken over");
+        assert_eq!(reb.resync, vec![3, 5], "both taken-over slots redraw on the viewer's grid");
+    }
+
+    #[test]
+    fn rebase_drops_an_own_edit_on_a_slot_the_outside_changed() {
+        // The viewer last saw slot 3 empty and put dirt there; a rollback meanwhile put
+        // stone there. The viewer's dirt is dropped, never written over the stone.
+        let base = slots(&[]);
+        let shadow = slots(&[]);
+        let current = slots(&[(3, 4)]);
+        let mut grid = shadow.clone();
+        grid[3] = stack(8);
+        let reb = rebase_offline_shadow(&shadow, &base, &current, &BTreeSet::new(), &[3], &grid);
+        assert!(reb.accepted.is_empty());
+        assert_eq!(reb.conflicts, vec![3]);
+        assert_eq!(reb.shadow[3], stack(4));
+        assert_eq!(reb.resync, vec![3]);
+    }
+
+    #[test]
+    fn rebase_without_outside_changes_accepts_every_own_edit() {
+        let base = slots(&[(1, 1)]);
+        let shadow = base.clone();
+        let mut grid = shadow.clone();
+        grid[1] = Vec::new(); // took the stack
+        grid[4] = stack(6); // placed one
+        let reb = rebase_offline_shadow(&shadow, &base, &base, &BTreeSet::new(), &[1, 4], &grid);
+        assert_eq!(reb.accepted, vec![1, 4]);
+        assert!(reb.conflicts.is_empty() && reb.resync.is_empty());
+        assert_eq!(reb.shadow, shadow, "the mirror copy is untouched until the edits apply");
+    }
+
+    #[test]
+    fn resolve_target_rejects_unknown_offline_names_and_uses_real_offline_uuid() {
+        let real_uuid = "11111111-2222-3333-4444-555555555555";
+        let online_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        // Online player resolves first.
+        let on = resolve_target_with(
+            "Alice",
+            |_| Some((online_uuid.into(), "Alice".into())),
+            |_| panic!("offline lookup should not run for online players"),
+        );
+        assert_eq!(on, Some(Target { uuid: online_uuid.into(), name: "Alice".into(), online: true }));
+
+        // Known offline player resolves to their real host-provided UUID.
+        let off = resolve_target_with(
+            "Bob",
+            |_| None,
+            |name| (name == "Bob").then(|| (real_uuid.into(), "Bob".into())),
+        );
+        assert_eq!(off, Some(Target { uuid: real_uuid.into(), name: "Bob".into(), online: false }));
+
+        // Unknown offline name is rejected (never turned into a fabricated offline-mode UUID).
+        let unknown = resolve_target_with("NeverJoined", |_| None, |_| None);
+        assert_eq!(unknown, None);
+
+        // Strict UUID spelling still resolves when not found by name.
+        let bare_uuid = resolve_target_with("550E8400E29B41D4A716446655440000", |_| None, |_| None);
+        assert_eq!(
+            bare_uuid,
+            Some(Target {
+                uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+                name: "550e8400e29b41d4a716446655440000".into(),
+                online: false,
+            })
+        );
+    }
+
+    #[test]
+    fn resync_offline_preserves_pending_slot_base_for_rollback_conflict_detection() {
+        // Viewer opens offline inventory where slot 5 holds a sword (1) and slot 3 is empty.
+        let mut base = slots(&[(5, 1)]);
+        // Viewer edits slot 5 offline (takes the sword -> empty).
+        let mut shadow = slots(&[]);
+        let pending: BTreeSet<usize> = [5].into_iter().collect();
+
+        // External rollback modifies BOTH slot 3 (dirt = 4) and slot 5 (diamond = 2).
+        let current = slots(&[(3, 4), (5, 2)]);
+
+        // Viewer clicks slot 3, triggering resync_offline.
+        let resynced = apply_resync_offline(&mut shadow, &mut base, &pending, &current);
+        assert_eq!(resynced, vec![3], "only non-pending diverged slot 3 is resynced");
+        assert_eq!(shadow[3], stack(4));
+        assert_eq!(base[3], stack(4));
+        assert_eq!(shadow[5], Vec::<u8>::new(), "pending slot 5 keeps viewer's shadow until flush");
+        assert_eq!(base[5], stack(1), "pending slot 5 MUST keep its original base, not the rolled-back diamond");
+
+        // On close or target join, flushable_slots checks pending slot 5 against base[5] (1) vs current[5] (2):
+        // it must be dropped as a conflict so the rolled-back diamond is NOT overwritten with empty!
+        let (write, dropped) = flushable_slots(&base, &current, &shadow, &pending);
+        assert!(write.is_empty(), "rolled-back slot 5 must not be overwritten on flush");
+        assert_eq!(dropped, vec![5]);
     }
 }
