@@ -33,7 +33,14 @@
 //! ([`flushable_slots`]). A slot changed both here and outside is a conflict: the outside value
 //! stands, the viewer's pending edit for it is dropped, and the viewer is told — pending edits
 //! never silently overwrite replaced data, and a stack the outside restored is not written over
-//! with the empty slot the viewer took it from.
+//! with the empty slot the viewer took it from. The same three-way check runs *before* an
+//! accepted click can touch a pending slot ([`target_moved`], [`mirror_diverged`],
+//! [`cancels_drag`]): a click the engine has already run on — a deposit, a swap, a shift-click,
+//! a drag — cannot be undone by dropping its slot afterwards, because the engine has moved the
+//! viewer's cursor stack with it. A pending slot the outside world changed since `base` is
+//! therefore settled before the engine runs and the click refused one-shot (the host resyncs
+//! the untouched cursor with the redrawn grid); a pending slot the outside world converged on
+//! (`current == shadow`) is re-based on that agreed value so the click inverts cleanly.
 //!
 //! Layout (InvSee++-compatible 6-row grid): mirror slots 0..=35 are the container slots (hotbar
 //! first, `Inventory.items` order), 36..=39 the armour boots→helmet, 40 the offhand, 41..=53 locked
@@ -428,12 +435,21 @@ fn multi_slot_click(input: i32, slot: i32, grid: i32) -> bool {
 }
 
 /// Whether the target of `viewer`'s mirror changed any mirror slot since the viewer last saw
-/// it — the multi-slot form of [`target_moved`]. `pending` slots are the viewer's own offline
-/// edits (the target's value there is not staleness) and are ignored. Offline, an outside
-/// replacement (a rollback) changed the storage without any event reaching this guest: the
-/// divergence is detected here, the mirror is re-based on the spot ([`resync_offline`]) so the
-/// refusal is one-shot, and the click is still refused.
+/// it — the multi-slot form of [`target_moved`]. Online, `pending` slots are the viewer's own
+/// offline edits (the target's value there is not staleness) and are ignored. Offline, an
+/// outside replacement (a rollback) changed the storage without any event reaching this guest:
+/// the divergence is detected here, the mirror is re-based on the spot ([`resync_offline`]) so
+/// the refusal is one-shot, and the click is still refused. Pending slots are three-way
+/// checked against `base` there: a pending slot the outside world moved since `base` refuses
+/// the click (see [`apply_pending_precheck`]), one it converged on does not.
 fn mirror_diverged(viewer: &str) -> bool {
+    mirror_diverged_for(viewer, None)
+}
+
+/// [`mirror_diverged`] restricted to the mirror slots a click can touch: `None` when the click
+/// can reach any slot (collect, bottom shift-click, quick-craft start), the touched set for a
+/// drag, whose distribution writes exactly its listed slots.
+fn mirror_diverged_for(viewer: &str, relevant: Option<&BTreeSet<usize>>) -> bool {
     let (ender, target, shadow, pending) = {
         let views = VIEWS.lock();
         let Some(view) = views.get(viewer) else {
@@ -447,7 +463,7 @@ fn mirror_diverged(viewer: &str) -> bool {
         )
     };
     if server::get_player_info(&target.uuid).is_none() {
-        return !resync_offline(viewer).is_empty();
+        return resync_offline(viewer, relevant).refuses(relevant);
     }
     diverged_slots(&shadow, &pending, &target, ender, true).is_some()
 }
@@ -491,35 +507,131 @@ fn apply_resync_offline(
     slots
 }
 
+/// Settle the `pending` slots a click is about to touch against the storage as it now stands,
+/// before the click engine runs. For each relevant pending slot, three-way against `base`:
+///
+/// - `current == base`: nobody outside touched it; the viewer's edit stands, nothing changes.
+/// - `current == shadow`: the outside write converged on the viewer's value. `base` takes that
+///   agreed value (the pending edit stays), so the click the engine is about to run — a take, a
+///   deposit, their inverse swap — is accepted by the applied-grid rebase instead of reading as
+///   a conflict against the stale `base` and dropping the cursor stack it just moved.
+/// - otherwise: a genuine conflict. The outside value stands: `shadow` and `base` take it and
+///   the pending edit is dropped. The slot is returned so the caller refuses the click — the
+///   engine never runs, the viewer's cursor keeps its stack, and the redrawn grid slot shows
+///   the stored value.
+///
+/// Slots outside `relevant` (`None` = every pending slot) keep their `shadow` and original
+/// `base`, so an unrelated click does not settle — or warn about — a conflict it cannot touch;
+/// the conflict is still detected at the next click that touches the slot, edit batch, or flush.
+/// Returns the conflicted slots settled here, in ascending order.
+fn apply_pending_precheck(
+    shadow: &mut [Vec<u8>],
+    base: &mut [Vec<u8>],
+    pending: &mut BTreeSet<usize>,
+    current: &[Vec<u8>],
+    relevant: Option<&BTreeSet<usize>>,
+) -> Vec<usize> {
+    let targets: Vec<usize> = pending
+        .iter()
+        .copied()
+        .filter(|slot| relevant.map_or(true, |set| set.contains(slot)))
+        .collect();
+    let mut conflicts = Vec::new();
+    for slot in targets {
+        let Some(agreed) = base.get(slot).cloned() else {
+            continue;
+        };
+        let now = current.get(slot).cloned().unwrap_or_default();
+        if now == agreed {
+            continue;
+        }
+        let Some(shown) = shadow.get(slot) else {
+            continue;
+        };
+        if now == *shown {
+            if let Some(slot_base) = base.get_mut(slot) {
+                *slot_base = now;
+            }
+            continue;
+        }
+        if let Some(shown_slot) = shadow.get_mut(slot) {
+            *shown_slot = now.clone();
+        }
+        if let Some(slot_base) = base.get_mut(slot) {
+            *slot_base = now;
+        }
+        conflicts.push(slot);
+    }
+    for slot in &conflicts {
+        pending.remove(slot);
+    }
+    conflicts
+}
+
+/// The outcome of one offline pre-click re-base ([`resync_offline`]).
+struct OfflinePrecheck {
+    /// Non-pending slots whose stored value diverged from the mirror, now re-based on it.
+    diverged: Vec<usize>,
+    /// Pending slots the outside world changed since `base` (and did not converge on), now
+    /// settled on the stored value with the viewer's pending edit dropped.
+    conflicts: Vec<usize>,
+}
+
+impl OfflinePrecheck {
+    /// Whether a click touching `relevant` (`None` = any mirror slot) must be refused: it
+    /// touches a settled diverged or conflicted slot, so it was aimed at the value the viewer
+    /// last saw, not the stored one now on the grid. Converged and untouched slots never refuse.
+    fn refuses(&self, relevant: Option<&BTreeSet<usize>>) -> bool {
+        match relevant {
+            None => !self.diverged.is_empty() || !self.conflicts.is_empty(),
+            Some(set) => self.diverged.iter().chain(self.conflicts.iter()).any(|slot| set.contains(slot)),
+        }
+    }
+}
+
 /// Re-base `viewer`'s offline mirror on the target's playerdata as it stands, if an outside
 /// write changed slots this view did not edit: those slots take the stored value (shadow,
-/// grid, and `base` — the stored value is the new agreed state), and the diverged slots are
-/// returned. One bounded read; pending slots keep the viewer's edits and their original `base`
-/// (their conflict is settled at the next edit batch or flush). No divergence, no writes and no
-/// redraws.
-fn resync_offline(viewer: &str) -> Vec<usize> {
+/// grid, and `base` — the stored value is the new agreed state). The `pending` slots in
+/// `relevant` (`None` = all of them) are settled by [`apply_pending_precheck`] in the same
+/// bounded read; pending slots outside `relevant` keep the viewer's edits and their original
+/// `base`. Settled slots are redrawn on the viewer's grid before the caller refuses the click
+/// that found them, so the host's resync of the refused click shows the stored values with the
+/// viewer's untouched cursor. No divergence, no writes and no redraws.
+fn resync_offline(viewer: &str, relevant: Option<&BTreeSet<usize>>) -> OfflinePrecheck {
+    let empty = OfflinePrecheck { diverged: Vec::new(), conflicts: Vec::new() };
     let (ender, target) = {
         let views = VIEWS.lock();
         let Some(view) = views.get(viewer) else {
-            return Vec::new();
+            return empty;
         };
         (view.ender, view.target.clone())
     };
     let current = read_storage(&Target { online: false, ..target }, ender);
-    let slots = {
+    let (precheck, redraw) = {
         let mut views = VIEWS.lock();
         let Some(view) = views.get_mut(viewer) else {
-            return Vec::new();
+            return empty;
         };
-        apply_resync_offline(&mut view.shadow, &mut view.base, &view.pending, &current)
+        let diverged = apply_resync_offline(&mut view.shadow, &mut view.base, &view.pending, &current);
+        let conflicts =
+            apply_pending_precheck(&mut view.shadow, &mut view.base, &mut view.pending, &current, relevant);
+        let redraw = diverged
+            .iter()
+            .chain(&conflicts)
+            .map(|&slot| GuiItem {
+                slot: slot as i32,
+                stack: view.shadow.get(slot).cloned().unwrap_or_default(),
+            })
+            .collect::<Vec<_>>();
+        (OfflinePrecheck { diverged, conflicts }, redraw)
     };
-    for &slot in &slots {
-        gui::set_item(
-            viewer,
-            &GuiItem { slot: slot as i32, stack: current.get(slot).cloned().unwrap_or_default() },
-        );
+    for item in &redraw {
+        gui::set_item(viewer, item);
     }
-    slots
+    if !precheck.conflicts.is_empty() {
+        warn_conflicts(viewer, precheck.conflicts.len());
+    }
+    precheck
 }
 
 /// The `inventory-drag` answer for a drag in `viewer`'s own view: true cancels it. A drag commits in
@@ -544,10 +656,18 @@ pub fn cancels_drag(viewer: &str, slots: &[i32]) -> bool {
         // refuse.
         return slots.iter().any(|&slot| slot >= 0 && slot < len);
     }
-    if !slots.iter().any(|&slot| slot >= 0 && slot < len) {
+    let relevant: BTreeSet<usize> = slots
+        .iter()
+        .filter_map(|&slot| usize::try_from(slot).ok())
+        .filter(|&slot| slot < len as usize)
+        .collect();
+    if relevant.is_empty() {
         return false;
     }
-    mirror_diverged(viewer)
+    // One bounded read settles the touched slots three-way, pending ones included: a drag over
+    // a pending slot an outside restore replaced is refused before any cursor stack spreads
+    // onto the stale copy, exactly as a multi-slot click is.
+    mirror_diverged_for(viewer, Some(&relevant))
 }
 
 /// `inventory-drag` event: cancel what [`cancels_drag`] refuses.
@@ -709,7 +829,11 @@ struct OfflineRebase {
 /// read, `own` this batch's changed slots and `grid` the grid after the click. A slot the outside
 /// changed (`current != base`) takes the outside value when the viewer did not change it, and is
 /// a conflict — outside value stands, viewer's edit dropped — when the viewer did and the two
-/// values differ. Slots the outside did not touch behave exactly as before.
+/// values differ. A pending slot the outside converged on (`current == shadow`, the viewer's
+/// pre-click value) is no conflict either: the engine acted on exactly the stored stack, so this
+/// batch's edit inverts that stack cleanly and is accepted — the applied-grid safety net for a
+/// click whose precheck ([`apply_pending_precheck`]) did not re-base `base` first. Slots the
+/// outside did not touch behave exactly as before.
 fn rebase_offline_shadow(
     shadow: &[Vec<u8>],
     base: &[Vec<u8>],
@@ -727,6 +851,14 @@ fn rebase_offline_shadow(
         let now = current.get(slot).map_or(empty, Vec::as_slice);
         let agreed = base.get(slot).map_or(empty, Vec::as_slice);
         if now == agreed {
+            if own.contains(&slot) {
+                accepted.push(slot);
+            }
+            continue;
+        }
+        if now == shadow[slot].as_slice() {
+            // Converged pending slot: the stored stack is the one the viewer saw (and the one
+            // the engine just inverted), so this batch's edit stands on it.
             if own.contains(&slot) {
                 accepted.push(slot);
             }
@@ -807,25 +939,37 @@ fn resync_moved(viewer: &str, moved: &[usize], live: &[Vec<u8>]) {
     }
 }
 
-/// Whether the target changed mirror slot `slot` since `viewer` last saw it. A pending slot is
-/// the viewer's own offline edit: false. Offline, an outside replacement is detected the same
-/// way ([`resync_offline`] re-bases the mirror first, so the refusal is one-shot).
+/// Whether the target changed mirror slot `slot` since `viewer` last saw it. Online, a pending
+/// slot is the viewer's own offline edit: false. Offline, an outside replacement is detected
+/// the same way ([`resync_offline`] re-bases the mirror first, so the refusal is one-shot) —
+/// pending slots included: skipping them here let the click engine run on a slot a restore had
+/// replaced since `base` (a take offered the restored stack's stale copy, a deposit or swap
+/// moved the cursor stack into the slot), and the applied-grid rebase then dropped the slot's
+/// edit with the cursor stack already consumed. The slot is therefore three-way settled before
+/// the engine runs ([`apply_pending_precheck`]): refused when the outside value conflicts, and
+/// allowed — on the re-based `base` — when it converged on the viewer's value.
 fn target_moved(viewer: &str, slot: usize) -> bool {
-    let (ender, target, seen) = {
+    let (ender, target, seen, pending_slot) = {
         let views = VIEWS.lock();
         let Some(view) = views.get(viewer) else {
             return false;
         };
-        if view.pending.contains(&slot) {
+        (
+            view.ender,
+            view.target.clone(),
+            view.shadow.get(slot).cloned().unwrap_or_default(),
+            view.pending.contains(&slot),
+        )
+    };
+    if server::get_player_info(&target.uuid).is_some() {
+        if pending_slot {
             return false;
         }
-        (view.ender, view.target.clone(), view.shadow.get(slot).cloned().unwrap_or_default())
-    };
-    if server::get_player_info(&target.uuid).is_none() {
-        return resync_offline(viewer).contains(&slot);
+        let live = read_storage(&Target { online: true, ..target }, ender);
+        return live.get(slot) != Some(&seen);
     }
-    let live = read_storage(&Target { online: true, ..target }, ender);
-    live.get(slot) != Some(&seen)
+    let relevant: BTreeSet<usize> = [slot].into_iter().collect();
+    resync_offline(viewer, Some(&relevant)).refuses(Some(&relevant))
 }
 
 /// `PlayerJoin` of `uuid`: the mirrors of that target, opened while it was offline, write their
@@ -1664,5 +1808,162 @@ mod tests {
         let (write, dropped) = flushable_slots(&base, &current, &shadow, &pending);
         assert!(write.is_empty(), "rolled-back slot 5 must not be overwritten on flush");
         assert_eq!(dropped, vec![5]);
+    }
+
+    #[test]
+    fn a_click_on_a_pending_slot_an_external_restore_replaced_is_refused_before_the_engine() {
+        // Player-facing interleaving: offline, the viewer took slot 5's sword (1) — pending
+        // empty, the stack on the viewer's cursor. A rollback then restored a diamond (2) into
+        // slot 5. The viewer's next click on slot 5 (deposit the cursor stack back, or a
+        // shift-click out of the slot) used to reach the engine: it consumed the cursor stack,
+        // and the applied-grid rebase then dropped the slot's edit, losing the stack. The
+        // precheck settles the slot first and refuses that one click instead.
+        let mut base = slots(&[(5, 1)]);
+        let mut shadow = slots(&[]);
+        let mut pending: BTreeSet<usize> = [5].into_iter().collect();
+        let current = slots(&[(5, 2)]);
+        let relevant: BTreeSet<usize> = [5].into_iter().collect();
+
+        let conflicts = apply_pending_precheck(&mut shadow, &mut base, &mut pending, &current, Some(&relevant));
+        assert_eq!(conflicts, vec![5], "the replaced pending slot conflicts before the engine runs");
+        assert_eq!(shadow[5], stack(2), "the restored diamond is the slot's value now");
+        assert_eq!(base[5], stack(2), "the stored value is the new agreed state");
+        assert!(pending.is_empty(), "the stale pending take is dropped with the settlement");
+
+        let refused = OfflinePrecheck { diverged: Vec::new(), conflicts };
+        assert!(refused.refuses(Some(&relevant)), "the deposit click is refused: the cursor stack is untouched");
+        assert!(!refused.refuses(Some(&[6].into_iter().collect())), "an unrelated slot is not refused for slot 5");
+
+        // One-shot: settling converged the mirror, so the viewer's retry click is judged on the
+        // restored diamond. Depositing the cursor stack (grid 3) now swaps against it cleanly.
+        assert!(
+            apply_pending_precheck(&mut shadow, &mut base, &mut pending, &current, Some(&relevant)).is_empty(),
+            "the retry click finds nothing left to settle"
+        );
+        let mut grid = shadow.clone();
+        grid[5] = stack(3);
+        let reb = rebase_offline_shadow(&shadow, &base, &current, &pending, &[5], &grid);
+        assert_eq!(reb.accepted, vec![5], "the retry deposit lands on the restored slot");
+        assert!(reb.conflicts.is_empty());
+    }
+
+    #[test]
+    fn an_unrelated_click_does_not_settle_a_pending_conflict_it_cannot_touch() {
+        // Same restore, but the viewer clicks slot 3 (also changed outside, not pending): the
+        // non-pending resync takes slot 3 over while the pending slot 5 keeps its shadow and
+        // original base, so the conflict is still there to settle when a click touches slot 5,
+        // and still drops the stale pending write at flush.
+        let mut base = slots(&[(5, 1)]);
+        let mut shadow = slots(&[]);
+        let mut pending: BTreeSet<usize> = [5].into_iter().collect();
+        let current = slots(&[(3, 4), (5, 2)]);
+        let relevant: BTreeSet<usize> = [3].into_iter().collect();
+
+        assert_eq!(apply_resync_offline(&mut shadow, &mut base, &pending, &current), vec![3]);
+        let conflicts = apply_pending_precheck(&mut shadow, &mut base, &mut pending, &current, Some(&relevant));
+        assert!(conflicts.is_empty(), "slot 5 is not settled by a click on slot 3");
+        assert_eq!(shadow[5], Vec::<u8>::new(), "pending slot 5 keeps the viewer's take");
+        assert_eq!(base[5], stack(1), "pending slot 5 keeps its original base");
+        assert_eq!(pending, [5].into_iter().collect());
+
+        let (write, dropped) = flushable_slots(&base, &current, &shadow, &pending);
+        assert!(write.is_empty());
+        assert_eq!(dropped, vec![5], "the untouched conflict still drops at flush, never overwriting the restore");
+    }
+
+    #[test]
+    fn a_pending_slot_the_outside_converged_on_rebases_so_the_inverse_take_is_accepted() {
+        // The viewer deposited a stack (7) offline — pending, shadow 7 over base 1 — and the
+        // outside write converged on exactly that 7. A take click inverts the stored stack onto
+        // the cursor. Against the stale base the taken slot read as a conflict and the applied
+        // rebase redrew the 7 under the cursor copy (a duplication); re-basing `base` on the
+        // converged value first accepts the take, so the cursor stack is the only copy and the
+        // flush empties the slot.
+        let mut base = slots(&[(5, 1)]);
+        let mut shadow = slots(&[(5, 7)]);
+        let mut pending: BTreeSet<usize> = [5].into_iter().collect();
+        let current = slots(&[(5, 7)]);
+        let relevant: BTreeSet<usize> = [5].into_iter().collect();
+
+        let conflicts = apply_pending_precheck(&mut shadow, &mut base, &mut pending, &current, Some(&relevant));
+        assert!(conflicts.is_empty(), "convergence is not a conflict");
+        assert_eq!(base[5], stack(7), "the converged value becomes the agreed base");
+        assert_eq!(pending, relevant, "the pending edit stands: storage already holds it");
+
+        let mut grid = shadow.clone();
+        grid[5] = Vec::new(); // the engine took the 7 onto the cursor
+        let reb = rebase_offline_shadow(&shadow, &base, &current, &pending, &[5], &grid);
+        assert_eq!(reb.accepted, vec![5], "the inverse take is accepted on the converged base");
+        assert!(reb.conflicts.is_empty(), "nothing is redrawn over the cursor's stack");
+    }
+
+    #[test]
+    fn rebase_accepts_a_deposit_on_a_converged_pending_slot_without_losing_the_cursor_stack() {
+        // Applied-grid safety net for a click whose precheck did not run: the viewer took slot
+        // 4's stack offline (pending empty), the outside write converged on empty, and the
+        // viewer deposits the cursor stack (8). The engine acted on the stored empty slot, so
+        // the deposit stands instead of vanishing with the slot's dropped edit.
+        let base = slots(&[(4, 1)]);
+        let shadow = slots(&[]);
+        let current = slots(&[]);
+        let mut grid = shadow.clone();
+        grid[4] = stack(8);
+        let pending: BTreeSet<usize> = [4].into_iter().collect();
+        let reb = rebase_offline_shadow(&shadow, &base, &current, &pending, &[4], &grid);
+        assert_eq!(reb.accepted, vec![4]);
+        assert!(reb.conflicts.is_empty());
+        assert_eq!(reb.shadow[4], Vec::<u8>::new(), "the mirror copy is untouched until the deposit applies");
+    }
+
+    #[test]
+    fn rebase_still_drops_a_deposit_on_a_pending_slot_the_outside_replaced() {
+        // The post-engine safety net unchanged: with no precheck settlement, a deposit (8) on a
+        // pending slot the outside replaced with a diamond (2) is dropped and the diamond
+        // redrawn — the precheck exists so the cursor stack never reaches this point.
+        let base = slots(&[(4, 1)]);
+        let shadow = slots(&[]);
+        let current = slots(&[(4, 2)]);
+        let mut grid = shadow.clone();
+        grid[4] = stack(8);
+        let pending: BTreeSet<usize> = [4].into_iter().collect();
+        let reb = rebase_offline_shadow(&shadow, &base, &current, &pending, &[4], &grid);
+        assert!(reb.accepted.is_empty());
+        assert_eq!(reb.conflicts, vec![4]);
+        assert_eq!(reb.shadow[4], stack(2), "the restored diamond stands over the dropped deposit");
+        assert_eq!(reb.resync, vec![4]);
+    }
+
+    #[test]
+    fn a_multi_slot_click_is_refused_when_any_pending_slot_was_replaced_externally() {
+        // Collect / bottom shift-click / quick-craft / drag can reach every mirror slot, so
+        // their precheck settles all pending slots: slot 5 (taken offline, restored outside)
+        // conflicts and refuses the whole click before anything distributes onto it, while the
+        // clean pending slot 6 is untouched and a later single click on it still lands.
+        let mut base = slots(&[(5, 1), (6, 3)]);
+        let mut shadow = slots(&[(6, 3)]);
+        let mut pending: BTreeSet<usize> = [5, 6].into_iter().collect();
+        let current = slots(&[(5, 2), (6, 3)]);
+
+        let conflicts = apply_pending_precheck(&mut shadow, &mut base, &mut pending, &current, None);
+        assert_eq!(conflicts, vec![5]);
+        assert_eq!(shadow[5], stack(2));
+        assert_eq!(pending, [6].into_iter().collect(), "the clean pending slot keeps its edit");
+        let refused = OfflinePrecheck { diverged: Vec::new(), conflicts };
+        assert!(refused.refuses(None), "the multi-slot click is refused whole");
+        assert!(
+            !refused.refuses(Some(&[6].into_iter().collect())),
+            "a single click on the clean pending slot is judged on its own slot"
+        );
+
+        // Converged-only pending slots do not refuse a multi-slot click: the settlement re-bases
+        // them and the distribution inverts the stored stacks.
+        let mut base = slots(&[(6, 9)]);
+        let mut shadow = slots(&[(6, 3)]);
+        let mut pending: BTreeSet<usize> = [6].into_iter().collect();
+        let current = slots(&[(6, 3)]);
+        let conflicts = apply_pending_precheck(&mut shadow, &mut base, &mut pending, &current, None);
+        assert!(conflicts.is_empty());
+        assert_eq!(base[6], stack(3));
+        assert!(!OfflinePrecheck { diverged: Vec::new(), conflicts }.refuses(None));
     }
 }

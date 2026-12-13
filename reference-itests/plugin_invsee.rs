@@ -94,20 +94,22 @@ fn title_text(t: &mc_protocol::Text) -> String {
     head + &t.extra.iter().map(title_text).collect::<String>()
 }
 
-/// `plugins/invsee/invsee.log` contents (the close audit). The file is written through the async
-/// storage writer: drain it before reading, or a same-tick close reads an empty file.
+/// `plugins/inventorywatch/invsee.log` contents (the close audit). The guest's storage
+/// namespace is its wasm stem (`inventorywatch`); the file keeps the `invsee.log` name.
+/// Written through the async storage writer: drain it before reading, or a same-tick close
+/// reads an empty file.
 fn audit(srv: &TestServer) -> String {
     beichen_world::fswriter::drain();
     let dir = srv.server.core.config.plugins_dir.clone().expect("the staged plugins dir");
-    std::fs::read_to_string(dir.join("invsee").join("invsee.log")).unwrap_or_default()
+    std::fs::read_to_string(dir.join("inventorywatch").join("invsee.log")).unwrap_or_default()
 }
 
-/// `plugins/invsee/invsee-queue.txt` contents (the `/invgive` overflow queue). Drained as
-/// [`audit`] is.
+/// `plugins/inventorywatch/invsee-queue.txt` contents (the `/invgive` overflow queue).
+/// Drained as [`audit`] is.
 fn queue(srv: &TestServer) -> String {
     beichen_world::fswriter::drain();
     let dir = srv.server.core.config.plugins_dir.clone().expect("the staged plugins dir");
-    std::fs::read_to_string(dir.join("invsee").join("invsee-queue.txt")).unwrap_or_default()
+    std::fs::read_to_string(dir.join("inventorywatch").join("invsee-queue.txt")).unwrap_or_default()
 }
 
 /// `players/data/<uuid>.dat` contents. Playerdata writes go through the async storage writer, so
@@ -547,6 +549,120 @@ fn offline_view_close_keeps_a_playerdata_write_made_while_it_was_open() {
     assert!(back.inventory[0].0.is_none(), "the source slot emptied");
     assert_eq!(slot_name(&back.inventory[2]), Some("minecraft:diamond"), "the concurrent write was reverted by the close");
     assert_eq!(slot_count(&back.inventory[2]), 3);
+}
+
+/// A pending offline take must not lose the viewer's cursor stack when an external restore
+/// replaces that pending slot before the viewer deposits it back. Staff takes Ghost's gold
+/// (pending empty slot, gold on the cursor), a restore puts diamonds in the slot, and staff
+/// clicks the slot to park the gold back. Before the fix the click reached the engine, the
+/// engine consumed the cursor stack into the slot, and the applied-grid rebase dropped the
+/// slot's edit for the restored diamond — the gold vanished. The precheck now refuses the
+/// click before the engine runs: the cursor keeps the gold, the grid shows the diamond, and
+/// parking the gold in a clean slot still works.
+#[test]
+fn offline_deposit_on_a_pending_slot_replaced_externally_loses_nothing() {
+    let Some(mut srv) = boot() else { return };
+    let mut staff = FakeClient::connect(&mut srv, "Staff");
+    assert!(staff.joined, "join failed");
+    grant(&mut srv, "Staff", &[(VIEW_INV, true), (EDIT_INV, true)]);
+
+    let mut pd = beichen_world::playerdata::PlayerData::empty();
+    pd.inventory[0] = Slot(Some(stack("minecraft:gold_ingot", 5)));
+    pd_write(&srv, "Ghost", &pd);
+
+    let views = staff.count(wp::OpenScreen::ID);
+    staff.command(&mut srv, "invsee Ghost");
+    staff.until(&mut srv, "offline view open", 3000, move |c| {
+        c.count(wp::OpenScreen::ID) > views && c.open_slot_name(0) == Some("minecraft:gold_ingot")
+    });
+
+    // Take the gold to the cursor: slot 0 is now a pending offline edit.
+    staff.click_open(&mut srv, 0);
+    staff.until(&mut srv, "gold on cursor", 3000, |c| c.carried_name() == Some("minecraft:gold_ingot"));
+
+    // An external restore replaces the pending slot while the gold sits on the cursor.
+    let mut other = pd_read(&srv, "Ghost");
+    other.inventory[0] = Slot(Some(stack("minecraft:diamond", 3)));
+    pd_write(&srv, "Ghost", &other);
+
+    // Depositing the cursor stack back into the replaced slot is refused before the engine
+    // runs: the gold stays on the cursor and the grid takes the restored diamond.
+    staff.click_open(&mut srv, 0);
+    staff.until(&mut srv, "refused deposit keeps the gold on the cursor", 3000, |c| {
+        c.carried_name() == Some("minecraft:gold_ingot") && c.open_slot_name(0) == Some("minecraft:diamond")
+    });
+
+    // The refusal is one-shot: parking the gold in a clean slot lands normally.
+    staff.click_open(&mut srv, 1);
+    staff.until(&mut srv, "gold parked in mirror slot 1", 3000, |c| {
+        c.open_slot_name(1) == Some("minecraft:gold_ingot") && c.carried_name().is_none()
+    });
+    staff.close_menu(&mut srv);
+    staff.until_server(&mut srv, "offline view closed", 3000, |s| {
+        s.players.players.values().any(|p| p.identity.name == "Staff" && p.open_menu.is_none())
+    });
+
+    let back = pd_read(&srv, "Ghost");
+    assert_eq!(slot_name(&back.inventory[0]), Some("minecraft:diamond"), "the restored stack survives the refused deposit");
+    assert_eq!(slot_count(&back.inventory[0]), 3);
+    assert_eq!(slot_name(&back.inventory[1]), Some("minecraft:gold_ingot"), "the cursor gold was parked, not lost");
+    assert_eq!(slot_count(&back.inventory[1]), 5);
+}
+
+/// The multi-slot form of the same interleaving: a shift-click out of the viewer's own
+/// inventory merges into the mirror, so it is precheck-refused whole when any pending slot was
+/// replaced externally. Staff holds Ghost's taken gold on the cursor (pending slot 0), a
+/// restore replaces slot 0 with diamonds, and a shift-click of staff's own cobble must not
+/// distribute into the stale slot (before the fix the cobble vanished into the dropped edit).
+#[test]
+fn offline_shift_click_into_a_pending_slot_replaced_externally_loses_nothing() {
+    let Some(mut srv) = boot() else { return };
+    let mut staff = FakeClient::connect(&mut srv, "Staff");
+    assert!(staff.joined, "join failed");
+    grant(&mut srv, "Staff", &[(VIEW_INV, true), (EDIT_INV, true)]);
+
+    let mut pd = beichen_world::playerdata::PlayerData::empty();
+    pd.inventory[0] = Slot(Some(stack("minecraft:gold_ingot", 5)));
+    pd_write(&srv, "Ghost", &pd);
+
+    let views = staff.count(wp::OpenScreen::ID);
+    staff.command(&mut srv, "invsee Ghost");
+    staff.until(&mut srv, "offline view open", 3000, move |c| {
+        c.count(wp::OpenScreen::ID) > views && c.open_slot_name(0) == Some("minecraft:gold_ingot")
+    });
+
+    staff.click_open(&mut srv, 0);
+    staff.until(&mut srv, "gold on cursor", 3000, |c| c.carried_name() == Some("minecraft:gold_ingot"));
+
+    let mut other = pd_read(&srv, "Ghost");
+    other.inventory[0] = Slot(Some(stack("minecraft:diamond", 3)));
+    pd_write(&srv, "Ghost", &other);
+
+    // Eight cobble in staff's own hotbar (menu slot 81 in the 9x6 view), then shift-click it
+    // into the mirror.
+    set_flat(&mut srv, "Staff", 36, stack("minecraft:cobblestone", 8));
+    staff.sync(&mut srv, 5);
+    staff.shift_click_open(&mut srv, 81);
+    staff.until(&mut srv, "refused shift keeps the gold on the cursor", 3000, |c| {
+        c.carried_name() == Some("minecraft:gold_ingot") && c.open_slot_name(0) == Some("minecraft:diamond")
+    });
+    assert_eq!(
+        slot_count(&srv.player("Staff").inventory.slots[36]),
+        8,
+        "the shift-clicked cobble stayed in staff's hotbar instead of vanishing into the replaced slot"
+    );
+    staff.close_menu(&mut srv);
+    staff.until_server(&mut srv, "offline view closed", 3000, |s| {
+        s.players.players.values().any(|p| p.identity.name == "Staff" && p.open_menu.is_none())
+    });
+
+    let back = pd_read(&srv, "Ghost");
+    assert_eq!(slot_name(&back.inventory[0]), Some("minecraft:diamond"), "the restored stack survives the refused shift-click");
+    assert_eq!(slot_count(&back.inventory[0]), 3);
+    assert!(
+        !back.inventory.iter().any(|slot| slot_name(slot) == Some("minecraft:cobblestone")),
+        "no cobble was distributed into the restored playerdata"
+    );
 }
 
 /// `/invgive` and `/invclear` apply the `invseeplusplus.exempt.*` check `/invsee` and `/endersee` run: an online
@@ -1428,6 +1544,23 @@ fn endergive_overflow_is_delivered_to_the_ender_chest_on_join() {
 /// consumes the new mirror; the stale editable close can clear the target.
 #[test]
 fn replacing_uhc_and_invsee_does_not_touch_the_target_or_lose_the_mirror() {
+    // Needs the `uhc` profile and both guests staged in the (disposable) tree under test;
+    // a standalone inventorywatch run stages neither, so skip instead of panicking in
+    // `with_profile`. `BEICHEN_REQUIRE_PLUGIN_WASM=1` still turns the skip into a failure.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = beichen_testkit::plugin_wasm_dir(&root);
+    let uhc_built = ["release", "debug"]
+        .into_iter()
+        .any(|p| target.join(p).join("uhc.wasm").is_file());
+    let uhc_profile = beichen_testkit::repo_profiles_dir().join("uhc.toml").is_file();
+    if !uhc_built || !uhc_profile || !invsee_guest_built() {
+        assert!(
+            std::env::var("BEICHEN_REQUIRE_PLUGIN_WASM").is_err(),
+            "the uhc profile/guest is not staged and BEICHEN_REQUIRE_PLUGIN_WASM is set"
+        );
+        eprintln!("skipping: uhc profile/guest not staged in this tree");
+        return;
+    }
     let mut srv = TestServer::with_profile("uhc").expect("UHC plus InvSee profile");
     beichen_server::plugins::install(&mut srv.server);
     srv.setup_platform();
