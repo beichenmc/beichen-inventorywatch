@@ -128,6 +128,16 @@ fn open_command(sender: &CommandSender, label: &str, args: &[String], ender: boo
     }
 }
 
+fn parse_amount(raw: Option<&String>) -> Result<i32, &'static str> {
+    let Some(s) = raw else {
+        return Ok(1);
+    };
+    match s.parse::<i32>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err("Amount must be a positive integer."),
+    }
+}
+
 /// `/invgive <player> <item type> [amount]` and `/endergive <player> <item type> [amount]`.
 fn give_command(sender: &CommandSender, label: &str, args: &[String], ender: bool) {
     let actor = actor_of(sender);
@@ -138,7 +148,10 @@ fn give_command(sender: &CommandSender, label: &str, args: &[String], ender: boo
     let (Some(arg), Some(token)) = (args.first(), args.get(1)) else {
         return reply(sender, &format!("Usage: /{label} <player> <item> [amount]"));
     };
-    let count = args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(1).max(1);
+    let count = match parse_amount(args.get(2)) {
+        Ok(n) => n,
+        Err(msg) => return reply(sender, msg),
+    };
     // `<item type>` is a bare or namespaced registry id; the addon takes no component syntax.
     let item = qualified(token);
     let Some(stack) = inventory::make_item(&item, count) else {
@@ -256,11 +269,14 @@ fn clear_command(sender: &CommandSender, label: &str, args: &[String], ender: bo
     }
     let removed = match clear_storage(&target, ender, filter.as_deref()) {
         Ok(removed) => removed,
-        Err(()) => {
+        Err(ClearError::FlushFailed) => {
             return reply(
                 sender,
                 &format!("Could not save every open InvSee edit for {}; the command did not run.", target.name),
             );
+        }
+        Err(ClearError::WriteFailed) => {
+            return reply(sender, &format!("Could not write offline storage for {}.", target.name));
         }
     };
     // Vanilla `ClearCommand` wording (`commands.clear.success.single` / `.multiple`).
@@ -289,25 +305,34 @@ fn clear_slots(slots: &mut [Vec<u8>], filter: Option<&str>) -> i32 {
     removed
 }
 
+enum ClearError {
+    FlushFailed,
+    WriteFailed,
+}
+
 /// Clear the matching stacks of the target's inventory (container, armour and offhand, as the mirror
-/// shows them) or ender chest, online or offline. Returns the removed count, or `Err(())` when an
-/// offline mirror could not flush its pending edits (the clear did not run).
-fn clear_storage(target: &mirror::Target, ender: bool, filter: Option<&str>) -> Result<i32, ()> {
+/// shows them) or ender chest, online or offline. Returns the removed count, or an error when an
+/// offline mirror could not flush its pending edits or the offline storage write failed.
+fn clear_storage(target: &mirror::Target, ender: bool, filter: Option<&str>) -> Result<i32, ClearError> {
     if !target.online {
         // Same single-writer rule as `/invgive`: flush the open mirrors' pending edits first and
         // re-base them on what the clear left, so a pending slot cannot restore a cleared stack (or
         // the mirror keep showing one the viewer would take a second copy of).
-        return mirror::edit_offline(&target.uuid, ender, || {
+        let (removed, saved) = mirror::edit_offline(&target.uuid, ender, || {
             let mut slots = inventory::offline_storage(&target.uuid, ender);
             let removed = clear_slots(&mut slots, filter);
-            inventory::set_offline_storage(&target.uuid, ender, &slots);
-            removed
-        });
+            let saved = removed == 0 || inventory::set_offline_storage(&target.uuid, ender, &slots);
+            (removed, saved)
+        })
+        .map_err(|()| ClearError::FlushFailed)?;
+        return if saved { Ok(removed) } else { Err(ClearError::WriteFailed) };
     }
     if ender {
         let mut slots = inventory::ender_chest(&target.uuid);
         let removed = clear_slots(&mut slots, filter);
-        inventory::set_ender_chest(&target.uuid, &slots);
+        if removed > 0 {
+            inventory::set_ender_chest(&target.uuid, &slots);
+        }
         return Ok(removed);
     }
     let mut all = inventory::get_contents(&target.uuid);
@@ -318,8 +343,22 @@ fn clear_storage(target: &mirror::Target, ender: bool, filter: Option<&str>) -> 
             removed += clear_slots(std::slice::from_mut(slot), filter);
         }
     }
-    inventory::set_contents(&target.uuid, &all);
+    if removed > 0 {
+        inventory::set_contents(&target.uuid, &all);
+    }
     Ok(removed)
+}
+
+/// Append one overflow stack to the queue, falling back to the in-memory requeue buffer if the
+/// file append fails so the overflow items are retried on the next join instead of lost.
+fn queue_add_with(
+    line: &str,
+    requeue: &mut String,
+    append: impl FnOnce(&str) -> Result<(), ()>,
+) {
+    if append(line).is_err() {
+        requeue.push_str(line);
+    }
 }
 
 /// Append one overflow stack to the queue.
@@ -328,11 +367,19 @@ fn queue_add(uuid: &str, item: &str, count: i32, ender: bool) {
         return;
     }
     let line = queue_line(uuid, item, count, ender);
-    if let Err(e) = storage::append_file(QUEUE_FILE, line.as_bytes()) {
-        log::log(log::Level::Warn, &format!("invsee: cannot queue {item} for {uuid}: {e}"));
-    } else {
-        INVGIVE_QUEUE_EMPTY.store(false, Ordering::Relaxed);
-    }
+    let mut requeue = REQUEUE.lock().clone();
+    queue_add_with(&line, &mut requeue, |text| match storage::append_file(QUEUE_FILE, text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            log::log(
+                log::Level::Warn,
+                &format!("invsee: cannot queue {item} for {uuid}; kept in memory for next drain: {e}"),
+            );
+            Err(())
+        }
+    });
+    *REQUEUE.lock() = requeue;
+    INVGIVE_QUEUE_EMPTY.store(false, Ordering::Relaxed);
 }
 
 /// One persisted stack. The optional destination keeps three-field legacy lines readable.
@@ -879,5 +926,45 @@ mod tests {
         assert_eq!(action_nodes(WatchAction::Clear, true), mirror::CLEAR_ENDER);
         assert_eq!(action_nodes(WatchAction::Clone, false), mirror::CLONE_INV);
         assert_eq!(action_nodes(WatchAction::Clone, true), mirror::CLONE_ENDER);
+    }
+
+    #[test]
+    fn failed_queue_add_keeps_items_in_requeue_for_next_drain() {
+        let mut req = String::new();
+        let file = RefCell::new(String::new());
+        let line = queue_line(ME, "minecraft:diamond", 12, true);
+        queue_add_with(&line, &mut req, |_| Err(()));
+        assert_eq!(req, line);
+
+        let delivered = RefCell::new(Vec::new());
+        let empty = drain_with(
+            ME,
+            &mut req,
+            |lines| {
+                file.borrow_mut().push_str(lines);
+                Ok(())
+            },
+            || Some(file.borrow().clone()),
+            |rest| {
+                *file.borrow_mut() = rest.to_string();
+                true
+            },
+            |item, count, ender| {
+                delivered.borrow_mut().push((item.to_string(), count, ender));
+                0
+            },
+        );
+        assert!(empty);
+        assert!(req.is_empty());
+        assert_eq!(*delivered.borrow(), vec![("minecraft:diamond".to_string(), 12, true)]);
+    }
+
+    #[test]
+    fn parse_amount_validates_positive_integers() {
+        assert_eq!(parse_amount(None), Ok(1));
+        assert_eq!(parse_amount(Some(&"16".to_string())), Ok(16));
+        assert!(parse_amount(Some(&"0".to_string())).is_err());
+        assert!(parse_amount(Some(&"-3".to_string())).is_err());
+        assert!(parse_amount(Some(&"abc".to_string())).is_err());
     }
 }

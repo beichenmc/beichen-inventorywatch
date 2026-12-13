@@ -607,7 +607,7 @@ fn resync_offline(viewer: &str, relevant: Option<&BTreeSet<usize>>) -> OfflinePr
         (view.ender, view.target.clone())
     };
     let current = read_storage(&Target { online: false, ..target }, ender);
-    let (precheck, redraw) = {
+    let (instance, precheck, redraw) = {
         let mut views = VIEWS.lock();
         let Some(view) = views.get_mut(viewer) else {
             return empty;
@@ -623,10 +623,12 @@ fn resync_offline(viewer: &str, relevant: Option<&BTreeSet<usize>>) -> OfflinePr
                 stack: view.shadow.get(slot).cloned().unwrap_or_default(),
             })
             .collect::<Vec<_>>();
-        (OfflinePrecheck { diverged, conflicts }, redraw)
+        (view.instance, OfflinePrecheck { diverged, conflicts }, redraw)
     };
-    for item in &redraw {
-        gui::set_item(viewer, item);
+    if gui_context::current_instance(viewer) == Some(instance) {
+        for item in &redraw {
+            gui::set_item(viewer, item);
+        }
     }
     if !precheck.conflicts.is_empty() {
         warn_conflicts(viewer, precheck.conflicts.len());
@@ -921,21 +923,24 @@ fn resync_moved(viewer: &str, moved: &[usize], live: &[Vec<u8>]) {
     if moved.is_empty() {
         return;
     }
-    let updates: Vec<GuiItem> = {
+    let (instance, updates): (u64, Vec<GuiItem>) = {
         let mut views = VIEWS.lock();
         let Some(view) = views.get_mut(viewer) else {
             return;
         };
-        moved
+        let items = moved
             .iter()
             .map(|&slot| {
                 view.shadow[slot] = live[slot].clone();
                 GuiItem { slot: slot as i32, stack: live[slot].clone() }
             })
-            .collect()
+            .collect();
+        (view.instance, items)
     };
-    for item in &updates {
-        gui::set_item(viewer, item);
+    if gui_context::current_instance(viewer) == Some(instance) {
+        for item in &updates {
+            gui::set_item(viewer, item);
+        }
     }
 }
 
@@ -1026,7 +1031,7 @@ fn switch_to_live(viewer: &str) {
         post[slot] = shadow[slot].clone();
     }
     let (copy, shown) = refresh_copy(&shadow, &post, &BTreeSet::new());
-    {
+    let instance = {
         let mut views = VIEWS.lock();
         let Some(view) = views.get_mut(viewer) else {
             return;
@@ -1035,9 +1040,12 @@ fn switch_to_live(viewer: &str) {
         view.shadow = copy.clone();
         view.base = post;
         view.pending.clear();
-    }
-    for slot in shown {
-        gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+        view.instance
+    };
+    if gui_context::current_instance(viewer) == Some(instance) {
+        for slot in shown {
+            gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+        }
     }
     if !dropped.is_empty() {
         warn_conflicts(viewer, dropped.len());
@@ -1060,7 +1068,7 @@ fn switch_to_offline(viewer: &str) {
     };
     let saved = read_storage(&Target { online: true, ..target }, ender);
     let (copy, shown) = refresh_copy(&shadow, &saved, &pending);
-    {
+    let instance = {
         let mut views = VIEWS.lock();
         let Some(view) = views.get_mut(viewer) else {
             return;
@@ -1070,9 +1078,12 @@ fn switch_to_offline(viewer: &str) {
         // The quit save is the new agreed storage; pending slots diverge from it by the
         // viewer's edits alone, which is exactly what the next conflict check compares.
         view.base = saved;
-    }
-    for slot in shown {
-        gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+        view.instance
+    };
+    if gui_context::current_instance(viewer) == Some(instance) {
+        for slot in shown {
+            gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+        }
     }
 }
 
@@ -1235,16 +1246,19 @@ fn rebase_offline(viewer: &str) {
     }
     let live = pad(inventory::offline_storage(&target.uuid, ender), view_len(ender));
     let (copy, shown) = refresh_copy(&shadow, &live, &BTreeSet::new());
-    {
+    let instance = {
         let mut views = VIEWS.lock();
         let Some(view) = views.get_mut(viewer) else {
             return;
         };
         view.shadow = copy.clone();
         view.base = live;
-    }
-    for slot in shown {
-        gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+        view.instance
+    };
+    if gui_context::current_instance(viewer) == Some(instance) {
+        for slot in shown {
+            gui::set_item(viewer, &GuiItem { slot: slot as i32, stack: copy[slot].clone() });
+        }
     }
 }
 
