@@ -905,15 +905,105 @@ fn log_conflicts(target_name: &str, dropped: &[usize]) {
     }
 }
 
+/// Clean-room prefix for `beichen-inventorywatch` messages.
+const CHAT_PREFIX_OPEN: &str = "[";
+const CHAT_PREFIX_LABEL: &str = "InvWatch";
+const CHAT_PREFIX_CLOSE: &str = "] ";
+
+/// Render a tiny MiniMessage-like string (`<aqua>`, `<green>`, `<red>`, `<yellow>`, `<gray>`,
+/// `<dark_gray>`, `<white>`, and matching closing tags) into an MC 26.4 JSON text component while
+/// preserving unknown `<...>` placeholders (such as `<player>`, `<item>`, `<source>`, `<target>`)
+/// verbatim. Uses a color stack so closing tags restore the outer color.
+pub fn format_json(input: &str) -> String {
+    let mut parts: Vec<serde_json::Value> = Vec::with_capacity(8);
+    parts.push(serde_json::json!({ "text": CHAT_PREFIX_OPEN, "color": "dark_gray" }));
+    parts.push(serde_json::json!({ "text": CHAT_PREFIX_LABEL, "color": "aqua" }));
+    parts.push(serde_json::json!({ "text": CHAT_PREFIX_CLOSE, "color": "dark_gray" }));
+
+    let mut stack: Vec<&'static str> = Vec::new();
+    let mut buf = String::with_capacity(input.len());
+    let mut rest = input;
+
+    let flush = |buf: &mut String, stack: &[&'static str], parts: &mut Vec<serde_json::Value>| {
+        if buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(buf);
+        if let Some(&color) = stack.last() {
+            parts.push(serde_json::json!({ "text": text, "color": color }));
+        } else {
+            parts.push(serde_json::json!({ "text": text }));
+        }
+    };
+
+    while let Some(lt) = rest.find('<') {
+        buf.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            buf.push('<');
+            buf.push_str(after_lt);
+            rest = "";
+            break;
+        };
+        let tag = &after_lt[..gt];
+        let next = &after_lt[gt + 1..];
+        if let Some(name) = tag.strip_prefix('/') {
+            if let Some(color) = mm_color(name)
+                && let Some(pos) = stack.iter().rposition(|&c| c == color)
+            {
+                flush(&mut buf, &stack, &mut parts);
+                stack.truncate(pos);
+                rest = next;
+                continue;
+            }
+            if name == "reset" {
+                flush(&mut buf, &stack, &mut parts);
+                stack.clear();
+                rest = next;
+                continue;
+            }
+        } else if let Some(color) = mm_color(tag) {
+            flush(&mut buf, &stack, &mut parts);
+            stack.push(color);
+            rest = next;
+            continue;
+        }
+        // Unknown `<...>` tag (e.g. `<player>`, `<item>`): keep literally!
+        buf.push('<');
+        buf.push_str(tag);
+        buf.push('>');
+        rest = next;
+    }
+    buf.push_str(rest);
+    flush(&mut buf, &stack, &mut parts);
+
+    serde_json::json!({ "text": "", "extra": parts }).to_string()
+}
+
+fn mm_color(tag: &str) -> Option<&'static str> {
+    match tag {
+        "aqua" => Some("aqua"),
+        "dark_aqua" => Some("dark_aqua"),
+        "green" => Some("green"),
+        "red" => Some("red"),
+        "yellow" => Some("yellow"),
+        "gray" => Some("gray"),
+        "dark_gray" => Some("dark_gray"),
+        "white" => Some("white"),
+        "gold" => Some("gold"),
+        _ => None,
+    }
+}
+
 /// Tell a viewer that `count` of its offline edits lost to a newer outside value (a rollback or
 /// another guest's write replaced the storage under the open mirror).
 fn warn_conflicts(viewer: &str, count: usize) {
     let message = format!(
-        "{count} edit(s) conflicted with the player's current data: kept the current value and discarded your edit."
+        "<yellow>{count}</yellow> <gray>edit(s) conflicted with the player's current data: kept the current value and discarded your edit.</gray>"
     );
     server::send_chat(
         &ChatTarget::Player(viewer.to_string()),
-        &serde_json::json!({ "text": message }).to_string(),
+        &format_json(&message),
     );
 }
 
@@ -1406,10 +1496,10 @@ pub fn on_player_quit(player: &str) {
         let writer_name = server::get_player_info(&writer).map(|info| info.name).unwrap_or(writer);
         let what = if view.ender { "ender chest" } else { "inventory" };
         let message = format!(
-            "Your view was closed: {}'s {what} can now only be viewed by {writer_name} because the player disconnected!",
+            "<yellow>Your view was closed:</yellow> <aqua>{}</aqua><gray>'s {what} can now only be viewed by</gray> <white>{writer_name}</white> <gray>because the player disconnected!</gray>",
             view.target.name
         );
-        server::send_chat(&ChatTarget::Player(viewer.clone()), &serde_json::json!({ "text": message }).to_string());
+        server::send_chat(&ChatTarget::Player(viewer.clone()), &format_json(&message));
         gui::close(&viewer);
         finish_view(view);
     }

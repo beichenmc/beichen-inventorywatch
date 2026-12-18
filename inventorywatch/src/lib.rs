@@ -34,8 +34,8 @@ static REQUEUE: Mutex<String> = Mutex::new(String::new());
 /// `storage::read_file(QUEUE_FILE)` once the queue is known empty. Cleared on every `queue_add`.
 static INVGIVE_QUEUE_EMPTY: AtomicBool = AtomicBool::new(false);
 
-const DENIED: &str = "Denied access! You are not allowed to do this.";
-const NO_PLAYER: &str = "You must be a player to execute this command!";
+const DENIED: &str = "<red>Denied access! You are not allowed to do this.</red>";
+const NO_PLAYER: &str = "<red>You must be a player to execute this command!</red>";
 
 /// `(uuid, name)` of the sender when it is a player; `None` for the console.
 fn actor_of(sender: &CommandSender) -> Option<(String, String)> {
@@ -50,7 +50,7 @@ fn reply(sender: &CommandSender, text: &str) {
         SenderKind::Console => ChatTarget::Console,
         SenderKind::Player => ChatTarget::Player(sender.player.clone().unwrap_or_else(|| sender.name.clone())),
     };
-    server::send_chat(&target, text);
+    server::send_chat(&target, &mirror::format_json(text));
 }
 
 /// What a command label does, however it was spelled.
@@ -110,21 +110,21 @@ fn open_command(sender: &CommandSender, label: &str, args: &[String], ender: boo
         return reply(sender, DENIED);
     }
     let Some(arg) = args.first() else {
-        return reply(sender, &format!("Usage: /{label} <player>"));
+        return reply(sender, &format!("<yellow>Usage:</yellow> <aqua>/{label}</aqua> <white><player></white>"));
     };
     let Some(target) = mirror::resolve_target(arg) else {
-        return reply(sender, &format!("Player not found: {arg}"));
+        return reply(sender, &format!("<red>Player not found:</red> <white>{arg}</white>"));
     };
     if !ender && target.uuid == viewer {
-        return reply(sender, &format!("You cannot use /{label} on yourself!"));
+        return reply(sender, &format!("<red>You cannot use</red> <aqua>/{label}</aqua> <red>on yourself!</red>"));
     }
     // `invseeplusplus.exempt.*` on an online target refuses everyone without the bypass.
     if target.online && mirror::exempted(&target.uuid, ender) && !mirror::allowed(&viewer, bypass_nodes) {
-        return reply(sender, &format!("{} is exempt from being spectated!", target.name));
+        return reply(sender, &format!("<red><white>{}</white> is exempt from being spectated!</red>", target.name));
     }
     let editable = mirror::allowed(&viewer, edit_nodes);
     if let Err(message) = mirror::open(&viewer, &viewer_name, target, ender, editable) {
-        reply(sender, &message);
+        reply(sender, &format!("<red>{message}</red>"));
     }
 }
 
@@ -134,7 +134,7 @@ fn parse_amount(raw: Option<&String>) -> Result<i32, &'static str> {
     };
     match s.parse::<i32>() {
         Ok(n) if n >= 1 => Ok(n),
-        _ => Err("Amount must be a positive integer."),
+        _ => Err("<red>Amount must be a positive integer.</red>"),
     }
 }
 
@@ -146,7 +146,7 @@ fn give_command(sender: &CommandSender, label: &str, args: &[String], ender: boo
         return reply(sender, DENIED);
     }
     let (Some(arg), Some(token)) = (args.first(), args.get(1)) else {
-        return reply(sender, &format!("Usage: /{label} <player> <item> [amount]"));
+        return reply(sender, &format!("<yellow>Usage:</yellow> <aqua>/{label}</aqua> <white><player> <item> [amount]</white>"));
     };
     let count = match parse_amount(args.get(2)) {
         Ok(n) => n,
@@ -155,17 +155,17 @@ fn give_command(sender: &CommandSender, label: &str, args: &[String], ender: boo
     // `<item type>` is a bare or namespaced registry id; the addon takes no component syntax.
     let item = qualified(token);
     let Some(stack) = inventory::make_item(&item, count) else {
-        return reply(sender, &format!("unknown item {item}"));
+        return reply(sender, &format!("<red>Unknown item:</red> <white>{item}</white>"));
     };
     let Some(target) = mirror::resolve_target(arg) else {
-        return reply(sender, &format!("Player not found: {arg}"));
+        return reply(sender, &format!("<red>Player not found:</red> <white>{arg}</white>"));
     };
     // `invseeplusplus.exempt.*` on an online target refuses everyone without the bypass — the same check
     // `/invsee` and `/endersee` apply.
     if let Some((actor_uuid, _)) = actor.as_ref() {
         let bypass_nodes = if ender { mirror::BYPASS_ENDER } else { mirror::BYPASS_INV };
         if target.online && mirror::exempted(&target.uuid, ender) && !mirror::allowed(actor_uuid, bypass_nodes) {
-            return reply(sender, &format!("{} is exempt from being spectated!", target.name));
+            return reply(sender, &format!("<red><white>{}</white> is exempt from being spectated!</red>", target.name));
         }
     }
     let leftover = if target.online {
@@ -182,7 +182,7 @@ fn give_command(sender: &CommandSender, label: &str, args: &[String], ender: boo
             Err(()) => {
                 return reply(
                     sender,
-                    &format!("Could not save every open InvSee edit for {}; the command did not run.", target.name),
+                    &format!("<red>Could not save every open InvSee edit for</red> <white>{}</white><red>; the command did not run.</red>", target.name),
                 );
             }
         }
@@ -195,9 +195,9 @@ fn give_command(sender: &CommandSender, label: &str, args: &[String], ender: boo
         }
         None => 0,
     };
-    reply(sender, &format!("Given [{item}] ({count}) to {}", target.name));
+    reply(sender, &format!("<green>Given</green> <aqua>[{item}]</aqua> <gray>({count})</gray> <green>to</green> <white>{}</white>", target.name));
     if queued > 0 {
-        reply(sender, &format!("Queued {queued} for next login"));
+        reply(sender, &format!("<yellow>Queued</yellow> <white>{queued}</white> <yellow>for next login.</yellow>"));
     }
 }
 
@@ -209,40 +209,40 @@ fn clone_command(sender: &CommandSender, label: &str, args: &[String], ender: bo
         return reply(sender, DENIED);
     }
     let Some(from_arg) = args.first() else {
-        return reply(sender, &format!("Usage: /{label} <source> [target]"));
+        return reply(sender, &format!("<yellow>Usage:</yellow> <aqua>/{label}</aqua> <white><source> [target]</white>"));
     };
     let to_arg = match args.get(1) {
         Some(arg) => arg.as_str(),
         None => match actor.as_ref() {
             Some((uuid, _)) => uuid.as_str(),
             None => {
-                return reply(sender, &format!("Usage: /{label} <source> <target>"));
+                return reply(sender, &format!("<yellow>Usage:</yellow> <aqua>/{label}</aqua> <white><source> <target></white>"));
             }
         },
     };
     let Some(source) = mirror::resolve_target(from_arg) else {
-        return reply(sender, &format!("Player not found: {from_arg}"));
+        return reply(sender, &format!("<red>Player not found:</red> <white>{from_arg}</white>"));
     };
     let Some(dest) = mirror::resolve_target(to_arg) else {
-        return reply(sender, &format!("Player not found: {to_arg}"));
+        return reply(sender, &format!("<red>Player not found:</red> <white>{to_arg}</white>"));
     };
     if source.uuid == dest.uuid {
-        return reply(sender, "Source and target cannot be the same player.");
+        return reply(sender, "<red>Source and target cannot be the same player.</red>");
     }
     if let Some((actor_uuid, _)) = actor.as_ref() {
         let bypass_nodes = if ender { mirror::BYPASS_ENDER } else { mirror::BYPASS_INV };
         for t in [&source, &dest] {
             if t.online && mirror::exempted(&t.uuid, ender) && !mirror::allowed(actor_uuid, bypass_nodes) {
-                return reply(sender, &format!("{} is exempt from being spectated!", t.name));
+                return reply(sender, &format!("<red><white>{}</white> is exempt from being spectated!</red>", t.name));
             }
         }
     }
     match mirror::clone_storage(&source, &dest, ender) {
         Ok(()) => {
             let kind = if ender { "ender chest" } else { "inventory" };
-            reply(sender, &format!("Cloned {}'s {kind} to {}.", source.name, dest.name));
+            reply(sender, &format!("<green>Cloned</green> <aqua>{}</aqua><gray>'s {kind} to</gray> <white>{}</white><green>.</green>", source.name, dest.name));
         }
-        Err(msg) => reply(sender, &msg),
+        Err(msg) => reply(sender, &format!("<red>{msg}</red>")),
     }
 }
 
@@ -254,17 +254,17 @@ fn clear_command(sender: &CommandSender, label: &str, args: &[String], ender: bo
         return reply(sender, DENIED);
     }
     let Some(arg) = args.first() else {
-        return reply(sender, &format!("Usage: /{label} <player> [item]"));
+        return reply(sender, &format!("<yellow>Usage:</yellow> <aqua>/{label}</aqua> <white><player> [item]</white>"));
     };
     let filter = args.get(1).map(|token| qualified(token));
     let Some(target) = mirror::resolve_target(arg) else {
-        return reply(sender, &format!("Player not found: {arg}"));
+        return reply(sender, &format!("<red>Player not found:</red> <white>{arg}</white>"));
     };
     // `invseeplusplus.exempt.*` on an online target refuses everyone without the bypass, as in `give_command`.
     if let Some((actor_uuid, _)) = actor.as_ref() {
         let bypass_nodes = if ender { mirror::BYPASS_ENDER } else { mirror::BYPASS_INV };
         if target.online && mirror::exempted(&target.uuid, ender) && !mirror::allowed(actor_uuid, bypass_nodes) {
-            return reply(sender, &format!("{} is exempt from being spectated!", target.name));
+            return reply(sender, &format!("<red><white>{}</white> is exempt from being spectated!</red>", target.name));
         }
     }
     let removed = match clear_storage(&target, ender, filter.as_deref()) {
@@ -272,18 +272,18 @@ fn clear_command(sender: &CommandSender, label: &str, args: &[String], ender: bo
         Err(ClearError::FlushFailed) => {
             return reply(
                 sender,
-                &format!("Could not save every open InvSee edit for {}; the command did not run.", target.name),
+                &format!("<red>Could not save every open InvSee edit for</red> <white>{}</white><red>; the command did not run.</red>", target.name),
             );
         }
         Err(ClearError::WriteFailed) => {
-            return reply(sender, &format!("Could not write offline storage for {}.", target.name));
+            return reply(sender, &format!("<red>Could not write offline storage for</red> <white>{}</white><red>.</red>", target.name));
         }
     };
     // Vanilla `ClearCommand` wording (`commands.clear.success.single` / `.multiple`).
     if filter.is_some() {
-        reply(sender, &format!("Removed {removed} matching items from player {}", target.name));
+        reply(sender, &format!("<green>Removed</green> <aqua>{removed}</aqua> <green>matching items from player</green> <white>{}</white>", target.name));
     } else {
-        reply(sender, &format!("Removed {removed} items from player {}", target.name));
+        reply(sender, &format!("<green>Removed</green> <aqua>{removed}</aqua> <green>items from player</green> <white>{}</white>", target.name));
     }
 }
 
