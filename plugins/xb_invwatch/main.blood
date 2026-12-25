@@ -1,0 +1,62 @@
+/// Tier-B hot-reloadable live inventory & enderchest viewer/editor plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings persisted into `HotPluginContext` or emitted as `PluginAction`s
+/// are heap-copied via `xb_api.own_str(...)` so unloading an old `.so` via
+/// `dlclose` never leaves dangling pointers into `.rodata`.
+namespace xb_invwatch
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+/// Pure, deterministic inventory watch event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_defaults(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        return handle_join(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        return handle_quit(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+        return handle_container_click(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

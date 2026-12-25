@@ -1,0 +1,855 @@
+/// Pure-Blood inventory & enderchest mirror engine for XBeichen (`caps: []`).
+///
+/// Persistent state lives strictly inside `xb_api.HotPluginContext` so snapshots,
+/// offline delivery queues, active viewer sessions, and the bounded audit log all
+/// survive logout, rejoin, and live `/xreload` swaps with zero `.rodata` leaks:
+/// - `ctx.kv["inv:<lower>"]`: latest player inventory snapshot
+///   (`sel=<sel>;<slot>:<item>:<count>:<dmg>:<max_dmg>;...`, matching host wire format)
+/// - `ctx.kv["ec:<lower>"]`: latest player enderchest snapshot (same slot format, 27 slots)
+/// - `ctx.kv["display:<lower>"]`: last observed display-case player name
+/// - `ctx.kv["viewer:<lower>"]`: active viewer session (`inv:<target>` or `ec:<target>`)
+/// - `ctx.flags["online:<lower>"]`: `true` while online, `false` after quit
+/// - `ctx.counters["id:<lower>"]`: active connection ID while online (`0` when offline)
+/// - `ctx.lists["queue:<lower>"]`: offline `/invgive` overflow queue (`<item>:<amount>`)
+/// - `ctx.lists["audit_log"]`: bounded audit log (capped at `AUDIT_LOG_CAP = 256`)
+namespace xb_invwatch
+
+pub const REQUIRED_OP_LEVEL: u8 = 2u8
+pub const AUDIT_LOG_KEY: str = "audit_log"
+pub const AUDIT_LOG_CAP: u64 = 256u64
+pub const EMPTY_SNAP: str = "sel=0"
+pub const INV_SLOT_COUNT: u64 = 36u64
+pub const ENDER_SLOT_COUNT: u64 = 27u64
+pub const MAX_STACK_SIZE: u64 = 64u64
+pub const MAX_GIVE_AMOUNT: u64 = 2304u64
+pub const MAX_OFFLINE_QUEUE: u64 = 64u64
+
+@derive(Show)
+pub struct SnapEntry {
+    pub slot: u64,
+    pub item: str,
+    pub count: u64,
+    pub damage: u64,
+    pub max_damage: u64,
+}
+
+@derive(Show)
+pub struct ParsedSnap {
+    pub selected: u64,
+    pub entries: Vec<SnapEntry>,
+}
+
+@derive(Copy)
+pub enum WatchCmd {
+    InvSee
+    EnderSee
+    InvGive
+    EnderGive
+    InvClear
+    EnderClear
+    InvClone
+    EnderClone
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn inv_key(lower_name: str) -> str {
+    xb_api.own_str("inv:$lower_name")
+}
+
+pub fn ec_key(lower_name: str) -> str {
+    xb_api.own_str("ec:$lower_name")
+}
+
+pub fn display_key(lower_name: str) -> str {
+    xb_api.own_str("display:$lower_name")
+}
+
+pub fn viewer_key(lower_name: str) -> str {
+    xb_api.own_str("viewer:$lower_name")
+}
+
+pub fn online_key(lower_name: str) -> str {
+    xb_api.own_str("online:$lower_name")
+}
+
+pub fn id_key(lower_name: str) -> str {
+    xb_api.own_str("id:$lower_name")
+}
+
+pub fn queue_key(lower_name: str) -> str {
+    xb_api.own_str("queue:$lower_name")
+}
+
+priv fn parse_u64_safe(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+pub fn normalize_item_name(raw: str) -> str {
+    let lower = to_lower_ascii(raw.trim())
+    if lower.is_empty() {
+        return xb_api.own_str("")
+    }
+    if lower.contains(":") {
+        xb_api.own_str(lower)
+    } else {
+        xb_api.own_str("minecraft:$lower")
+    }
+}
+
+priv fn strip_mc_namespace(item: str) -> str {
+    if item.starts_with("minecraft:") {
+        xb_api.own_str(item[10..item.len()])
+    } else {
+        xb_api.own_str(item)
+    }
+}
+
+priv fn item_matches(entry_item: str, filter_norm: str) -> bool {
+    let lhs = to_lower_ascii(entry_item)
+    let rhs = to_lower_ascii(filter_norm)
+    if lhs == rhs {
+        return true
+    }
+    strip_mc_namespace(lhs) == strip_mc_namespace(rhs)
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = s.split(" ")
+    for i in 0..raw.len() {
+        let w = raw[i].trim()
+        if !w.is_empty() {
+            out.push(xb_api.own_str(w))
+        }
+    }
+    out
+}
+
+/// Ensures baseline containers exist without overwriting state across `/xreload`.
+pub fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    if !ctx.lists.contains(AUDIT_LOG_KEY) {
+        ctx.lists.insert(xb_api.own_str(AUDIT_LOG_KEY), [])
+    }
+}
+
+priv fn set_reply(mut ctx: xb_api.HotPluginContext, text: str) {
+    ctx.reply_text = xb_api.own_str(text)
+}
+
+priv fn display_name_for(ctx: xb_api.HotPluginContext, lower_name: str, fallback: str) -> str {
+    match ctx.kv.get_view("display:$lower_name") {
+        .Some(saved) if !saved.is_empty() => xb_api.own_str(saved),
+        _ => xb_api.own_str(fallback),
+    }
+}
+
+priv fn remember_display(mut ctx: xb_api.HotPluginContext, lower_name: str, raw_name: str) {
+    let trimmed = raw_name.trim()
+    if !trimmed.is_empty() {
+        ctx.kv.insert(display_key(lower_name), xb_api.own_str(trimmed))
+    }
+}
+
+priv fn resolve_online_id(ctx: xb_api.HotPluginContext, lower_name: str) -> u64 {
+    if ctx.flags.lookup("online:$lower_name") is .Some(online) && online {
+        if ctx.counters.lookup("id:$lower_name") is .Some(raw_id) && raw_id > 0i64 {
+            return raw_id.cast_unsigned()
+        }
+    }
+    if ctx.target_id != 0u64 && !ctx.target_name.is_empty() {
+        if to_lower_ascii(ctx.target_name) == lower_name {
+            return ctx.target_id
+        }
+    }
+    if ctx.actor_id != 0u64 && !ctx.actor_name.is_empty() {
+        if to_lower_ascii(ctx.actor_name) == lower_name {
+            return ctx.actor_id
+        }
+    }
+    0u64
+}
+
+priv fn record_audit(
+    mut ctx: xb_api.HotPluginContext,
+    action: str,
+    target_display: str,
+    detail: str,
+) {
+    let actor = if ctx.actor_name.trim().is_empty() {
+        "console"
+    } else {
+        ctx.actor_name.trim()
+    }
+    let entry = xb_api.own_str("t=${ctx.tick} actor=$actor cmd=$action target=$target_display detail=$detail")
+    let next: Vec<str> = []
+    if ctx.lists.get_view(AUDIT_LOG_KEY) is .Some(existing) {
+        let len = existing.len()
+        let start = if len >= AUDIT_LOG_CAP {
+            len - AUDIT_LOG_CAP + 1u64
+        } else {
+            0u64
+        }
+        for i in start..len {
+            next.push(xb_api.own_str(existing[i]))
+        }
+    }
+    next.push(move entry)
+    ctx.lists.insert(xb_api.own_str(AUDIT_LOG_KEY), move next)
+}
+
+pub fn parse_snap(serialized: str) -> ParsedSnap {
+    let selected: u64 = 0u64
+    let entries: Vec<SnapEntry> = []
+    let parts = serialized.split(";")
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() {
+            continue
+        }
+        if part.starts_with("sel=") {
+            if parse_u64_safe(part[4..part.len()]) is .Some(sel) {
+                selected = if sel > 8u64 { 8u64 } else { sel }
+            }
+            continue
+        }
+        let fields = part.split(":")
+        if fields.len() < 5u64 {
+            continue
+        }
+        let n = fields.len()
+        let .Some(slot) = parse_u64_safe(fields[0]) else { continue }
+        let .Some(count) = parse_u64_safe(fields[n - 3u64]) else { continue }
+        let .Some(damage) = parse_u64_safe(fields[n - 2u64]) else { continue }
+        let .Some(max_damage) = parse_u64_safe(fields[n - 1u64]) else { continue }
+        if count == 0u64 {
+            continue
+        }
+        let item_parts: Vec<str> = []
+        for j in 1u64..(n - 3u64) {
+            item_parts.push(xb_api.own_str(fields[j]))
+        }
+        let item = xb_api.own_str(std.text.join(item_parts, ":"))
+        entries.push(SnapEntry { slot, item, count, damage, max_damage })
+    }
+    ParsedSnap { selected, entries }
+}
+
+priv fn sort_entries_by_slot(mut entries: Vec<SnapEntry>) {
+    let n = entries.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && entries[j - 1u64].slot > entries[j].slot {
+            let tmp = entries[j - 1u64].slot
+            let tmp_item = xb_api.own_str(entries[j - 1u64].item)
+            let tmp_count = entries[j - 1u64].count
+            let tmp_dmg = entries[j - 1u64].damage
+            let tmp_max = entries[j - 1u64].max_damage
+            entries[j - 1u64] = SnapEntry {
+                slot: entries[j].slot,
+                item: xb_api.own_str(entries[j].item),
+                count: entries[j].count,
+                damage: entries[j].damage,
+                max_damage: entries[j].max_damage,
+            }
+            entries[j] = SnapEntry {
+                slot: tmp,
+                item: move tmp_item,
+                count: tmp_count,
+                damage: tmp_dmg,
+                max_damage: tmp_max,
+            }
+            j -= 1u64
+        }
+    }
+}
+
+pub fn serialize_snap(snap: ParsedSnap) -> str {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_str("sel=")
+    b.push_u64(snap.selected)
+    for i in 0..snap.entries.len() {
+        let e = snap.entries[i]
+        if e.count == 0u64 {
+            continue
+        }
+        b.push_str(";")
+        b.push_u64(e.slot)
+        b.push_str(":")
+        b.push_str(e.item)
+        b.push_str(":")
+        b.push_u64(e.count)
+        b.push_str(":")
+        b.push_u64(e.damage)
+        b.push_str(":")
+        b.push_u64(e.max_damage)
+    }
+    b.into_str_lossy()
+}
+
+/// Adds `amount` of `item_norm` into `serialized` within `0..slot_count`.
+/// Returns `(updated_snapshot, remaining_overflow)`.
+pub fn add_item_to_snap(
+    serialized: str,
+    item_norm: str,
+    amount: u64,
+    slot_count: u64,
+) -> (str, u64) {
+    let snap = parse_snap(serialized)
+    let rem = amount
+    // First top up existing undamaged stacks matching `item_norm`.
+    for i in 0..snap.entries.len() {
+        if rem == 0u64 {
+            break
+        }
+        let e = snap.entries[i]
+        if e.slot < slot_count
+            && e.damage == 0u64
+            && e.max_damage == 0u64
+            && e.count < MAX_STACK_SIZE
+            && item_matches(e.item, item_norm)
+        {
+            let room = MAX_STACK_SIZE - e.count
+            let take = if rem < room { rem } else { room }
+            snap.entries[i].count = e.count + take
+            rem -= take
+        }
+    }
+    // Then fill free slots in ascending order.
+    let slot: u64 = 0u64
+    while rem > 0u64 && slot < slot_count {
+        let occupied = for i in 0..snap.entries.len() {
+            if snap.entries[i].slot == slot {
+                break true
+            }
+        } else {
+            false
+        }
+        if !occupied {
+            let take = if rem < MAX_STACK_SIZE { rem } else { MAX_STACK_SIZE }
+            snap.entries.push(SnapEntry {
+                slot,
+                item: xb_api.own_str(item_norm),
+                count: take,
+                damage: 0u64,
+                max_damage: 0u64,
+            })
+            rem -= take
+        }
+        slot += 1u64
+    }
+    sort_entries_by_slot(mut snap.entries)
+    (serialize_snap(snap), rem)
+}
+
+/// Clears all stacks or only stacks matching `item_filter` from `serialized`.
+/// Returns `(updated_snapshot, removed_stack_count, removed_item_count)`.
+pub fn clear_snap(serialized: str, item_filter: str) -> (str, u64, u64) {
+    let snap = parse_snap(serialized)
+    let kept: Vec<SnapEntry> = []
+    let removed_stacks: u64 = 0u64
+    let removed_items: u64 = 0u64
+    let filter_norm = normalize_item_name(item_filter)
+    for i in 0..snap.entries.len() {
+        let e = snap.entries[i]
+        let drop = if filter_norm.is_empty() {
+            true
+        } else {
+            item_matches(e.item, filter_norm)
+        }
+        if drop {
+            removed_stacks += 1u64
+            removed_items += e.count
+        } else {
+            kept.push(SnapEntry {
+                slot: e.slot,
+                item: xb_api.own_str(e.item),
+                count: e.count,
+                damage: e.damage,
+                max_damage: e.max_damage,
+            })
+        }
+    }
+    let out = ParsedSnap { selected: snap.selected, entries: move kept }
+    (serialize_snap(out), removed_stacks, removed_items)
+}
+
+pub struct SnapSummaryMeta {
+    pub label: str,
+    pub display: str,
+    pub is_online: bool,
+}
+
+pub fn format_snap_summary(meta: SnapSummaryMeta, serialized: str) -> str {
+    let status = if meta.is_online { "online" } else { "offline" }
+    let snap = parse_snap(serialized)
+    if snap.entries.is_empty() {
+        return xb_api.own_str("[InvWatch] ${meta.display} ($status) ${meta.label}: empty")
+    }
+    let parts: Vec<str> = []
+    for i in 0..snap.entries.len() {
+        let e = snap.entries[i]
+        parts.push(xb_api.own_str("[${e.slot}] ${e.item} x${e.count}"))
+    }
+    let body = std.text.join(parts, ", ")
+    xb_api.own_str("[InvWatch] ${meta.display} ($status) ${meta.label} (${snap.entries.len()} stacks): $body")
+}
+
+priv fn emit_give_chunked(
+    mut ctx: xb_api.HotPluginContext,
+    target_id: u64,
+    item_norm: str,
+    amount: u64,
+) {
+    let rem = amount
+    while rem > 0u64 {
+        let chunk = if rem > MAX_STACK_SIZE { MAX_STACK_SIZE } else { rem }
+        ctx.emit_give_item(target_id, item_norm, chunk.to_u8())
+        rem -= chunk
+    }
+}
+
+priv fn enqueue_offline_item(
+    mut ctx: xb_api.HotPluginContext,
+    target_lower: str,
+    item_norm: str,
+    amount: u64,
+) -> bool {
+    let next: Vec<str> = []
+    if ctx.lists.get_view("queue:$target_lower") is .Some(existing) {
+        if existing.len() >= MAX_OFFLINE_QUEUE {
+            return false
+        }
+        for i in 0..existing.len() {
+            next.push(xb_api.own_str(existing[i]))
+        }
+    }
+    next.push(xb_api.own_str("$item_norm:$amount"))
+    ctx.lists.insert(queue_key(target_lower), move next)
+    true
+}
+
+priv fn parse_queue_entry(entry: str) -> Option<(str, u64)> {
+    let fields = entry.split(":")
+    let n = fields.len()
+    if n < 2u64 {
+        return .None
+    }
+    let .Some(amount) = parse_u64_safe(fields[n - 1u64]) else { return .None }
+    if amount == 0u64 {
+        return .None
+    }
+    let item_parts: Vec<str> = []
+    for i in 0u64..(n - 1u64) {
+        item_parts.push(xb_api.own_str(fields[i]))
+    }
+    let item = normalize_item_name(std.text.join(item_parts, ":"))
+    if item.is_empty() {
+        return .None
+    }
+    .Some((move item, amount))
+}
+
+priv fn drain_offline_queue(mut ctx: xb_api.HotPluginContext, lower_name: str, target_id: u64) -> u64 {
+    if target_id == 0u64 {
+        return 0u64
+    }
+    let entries: Vec<str> = []
+    if ctx.lists.get_view("queue:$lower_name") is .Some(existing) {
+        for i in 0..existing.len() {
+            entries.push(xb_api.own_str(existing[i]))
+        }
+    }
+    if entries.is_empty() {
+        return 0u64
+    }
+    let delivered_items: u64 = 0u64
+    for i in 0..entries.len() {
+        if parse_queue_entry(entries[i]) is .Some((item_norm, amount)) {
+            emit_give_chunked(mut ctx, target_id, item_norm, amount)
+            delivered_items += amount
+        }
+    }
+    ctx.lists.insert(queue_key(lower_name), [])
+    delivered_items
+}
+
+priv fn sync_actor_inv_snapshot(mut ctx: xb_api.HotPluginContext, lower_name: str) {
+    if !ctx.actor_inventory_snap.is_empty() {
+        let snap = xb_api.own_str(ctx.actor_inventory_snap)
+        ctx.kv.insert(inv_key(lower_name), move snap)
+    } else if !ctx.kv.contains("inv:$lower_name") {
+        ctx.kv.insert(inv_key(lower_name), xb_api.own_str(EMPTY_SNAP))
+    }
+    if !ctx.kv.contains("ec:$lower_name") {
+        ctx.kv.insert(ec_key(lower_name), xb_api.own_str(EMPTY_SNAP))
+    }
+}
+
+pub fn handle_join(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    if ctx.actor_name.trim().is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let lower = to_lower_ascii(ctx.actor_name.trim())
+    remember_display(mut ctx, lower, ctx.actor_name)
+    ctx.flags.insert(online_key(lower), true)
+    if ctx.actor_id != 0u64 {
+        ctx.counters.insert(id_key(lower), ctx.actor_id.cast_signed())
+    }
+    sync_actor_inv_snapshot(mut ctx, lower)
+    let delivered = drain_offline_queue(mut ctx, lower, ctx.actor_id)
+    if delivered > 0u64 {
+        let display = display_name_for(ctx, lower, ctx.actor_name)
+        ctx.emit_message(ctx.actor_id, "[InvWatch] Delivered $delivered queued item(s) to your inventory.")
+        record_audit(mut ctx, "queue_drain", display, "delivered=$delivered")
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+pub fn handle_quit(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    if ctx.actor_name.trim().is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let lower = to_lower_ascii(ctx.actor_name.trim())
+    remember_display(mut ctx, lower, ctx.actor_name)
+    if !ctx.actor_inventory_snap.is_empty() {
+        ctx.kv.insert(inv_key(lower), xb_api.own_str(ctx.actor_inventory_snap))
+    }
+    ctx.flags.insert(online_key(lower), false)
+    ctx.counters.insert(id_key(lower), 0i64)
+    let _ = ctx.kv.remove("viewer:$lower")
+    xb_api.HOT_RET_ALLOW
+}
+
+pub fn handle_container_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    if !ctx.actor_name.trim().is_empty() && !ctx.actor_inventory_snap.is_empty() {
+        let lower = to_lower_ascii(ctx.actor_name.trim())
+        remember_display(mut ctx, lower, ctx.actor_name)
+        ctx.kv.insert(inv_key(lower), xb_api.own_str(ctx.actor_inventory_snap))
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn parse_cmd_label(label: str) -> Option<WatchCmd> {
+    if label == "invsee" || label == "inv" || label == "isee" || label == "inventorysee" {
+        .Some(.InvSee)
+    } else if label == "endersee" || label == "esee" || label == "enderchestsee" {
+        .Some(.EnderSee)
+    } else if label == "invgive" || label == "igive" || label == "inventorygive" {
+        .Some(.InvGive)
+    } else if label == "endergive" || label == "egive" || label == "enderchestgive" {
+        .Some(.EnderGive)
+    } else if label == "invclear" || label == "iclear" || label == "inventoryclear" {
+        .Some(.InvClear)
+    } else if label == "enderclear" || label == "eclear" || label == "enderchestclear" {
+        .Some(.EnderClear)
+    } else if label == "invclone" || label == "iclone" || label == "inventoryclone" {
+        .Some(.InvClone)
+    } else if label == "enderclone" || label == "eclone" || label == "enderchestclone" {
+        .Some(.EnderClone)
+    } else {
+        .None
+    }
+}
+
+priv fn cmd_audit_name(cmd: WatchCmd) -> str {
+    match cmd {
+        .InvSee => "invsee",
+        .EnderSee => "endersee",
+        .InvGive => "invgive",
+        .EnderGive => "endergive",
+        .InvClear => "invclear",
+        .EnderClear => "enderclear",
+        .InvClone => "invclone",
+        .EnderClone => "enderclone",
+    }
+}
+
+priv fn parse_amount_arg(raw: str) -> Option<u64> {
+    let .Some(v) = parse_u64_safe(raw) else { return .None }
+    if v == 0u64 || v > MAX_GIVE_AMOUNT {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn handle_see(mut ctx: xb_api.HotPluginContext, is_ender: bool, args: [str]) -> i32 {
+    if args.is_empty() {
+        let usage = if is_ender { "/endersee <player>" } else { "/invsee <player>" }
+        set_reply(mut ctx, "[InvWatch] Usage: $usage")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let target_raw = args[0]
+    let target_lower = to_lower_ascii(target_raw)
+    let online_id = resolve_online_id(ctx, target_lower)
+    // Refresh live snapshot if inspecting the current actor and host attached one.
+    if !is_ender && online_id != 0u64 && !ctx.actor_inventory_snap.is_empty()
+        && to_lower_ascii(ctx.actor_name.trim()) == target_lower
+    {
+        ctx.kv.insert(inv_key(target_lower), xb_api.own_str(ctx.actor_inventory_snap))
+    }
+    let store_key = if is_ender { "ec:$target_lower" } else { "inv:$target_lower" }
+    let label = if is_ender { "enderchest" } else { "inventory" }
+    let snap_opt: Option<str> = match ctx.kv.get_view(store_key) {
+        .Some(s) => .Some(xb_api.own_str(s)),
+        .None => .None,
+    }
+    let display = display_name_for(ctx, target_lower, target_raw)
+    let .Some(snap) = snap_opt else {
+        set_reply(mut ctx, "[InvWatch] No $label snapshot found for $display.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let viewer_lower = if ctx.actor_name.trim().is_empty() {
+        xb_api.own_str("console")
+    } else {
+        to_lower_ascii(ctx.actor_name.trim())
+    }
+    let prefix = if is_ender { "ec" } else { "inv" }
+    ctx.kv.insert(viewer_key(viewer_lower), xb_api.own_str("$prefix:$target_lower"))
+    let status = if online_id != 0u64 { "online" } else { "offline" }
+    let meta = SnapSummaryMeta {
+        label: xb_api.own_str(label),
+        display: xb_api.own_str(display),
+        is_online: online_id != 0u64,
+    }
+    set_reply(mut ctx, format_snap_summary(meta, snap))
+    let audit_cmd = if is_ender { "endersee" } else { "invsee" }
+    record_audit(mut ctx, audit_cmd, display, "status=$status")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_give(mut ctx: xb_api.HotPluginContext, is_ender: bool, args: [str]) -> i32 {
+    if args.len() < 2u64 {
+        let usage = if is_ender {
+            "/endergive <player> <item> [amount]"
+        } else {
+            "/invgive <player> <item> [amount]"
+        }
+        set_reply(mut ctx, "[InvWatch] Usage: $usage")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let target_raw = args[0]
+    let target_lower = to_lower_ascii(target_raw)
+    let item_norm = normalize_item_name(args[1])
+    if item_norm.is_empty() {
+        set_reply(mut ctx, "[InvWatch] Invalid item name.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let amount: u64 = if args.len() >= 3u64 {
+        let .Some(parsed) = parse_amount_arg(args[2]) else {
+            set_reply(mut ctx, "[InvWatch] Amount must be between 1 and $MAX_GIVE_AMOUNT.")
+            return xb_api.HOT_RET_CANCEL
+        }
+        parsed
+    } else {
+        1u64
+    }
+    let display = display_name_for(ctx, target_lower, target_raw)
+    if is_ender {
+        let prev = match ctx.kv.get_view("ec:$target_lower") {
+            .Some(s) => xb_api.own_str(s),
+            .None => xb_api.own_str(EMPTY_SNAP),
+        }
+        let (updated, overflow) = add_item_to_snap(prev, item_norm, amount, ENDER_SLOT_COUNT)
+        ctx.kv.insert(ec_key(target_lower), move updated)
+        let added = amount - overflow
+        if overflow > 0u64 {
+            set_reply(mut ctx, "[InvWatch] Added $added x $item_norm to $display's enderchest ($overflow overflow not stored).")
+        } else {
+            set_reply(mut ctx, "[InvWatch] Added $added x $item_norm to $display's enderchest.")
+        }
+        record_audit(mut ctx, "endergive", display, "$item_norm:$added")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let online_id = resolve_online_id(ctx, target_lower)
+    if online_id != 0u64 {
+        emit_give_chunked(mut ctx, online_id, item_norm, amount)
+        let prev = match ctx.kv.get_view("inv:$target_lower") {
+            .Some(s) => xb_api.own_str(s),
+            .None => xb_api.own_str(EMPTY_SNAP),
+        }
+        let (updated, _) = add_item_to_snap(prev, item_norm, amount, INV_SLOT_COUNT)
+        ctx.kv.insert(inv_key(target_lower), move updated)
+        set_reply(mut ctx, "[InvWatch] Gave $amount x $item_norm to online player $display.")
+        record_audit(mut ctx, "invgive", display, "online:$item_norm:$amount")
+    } else {
+        if enqueue_offline_item(mut ctx, target_lower, item_norm, amount) {
+            set_reply(mut ctx, "[InvWatch] $display is offline; queued $amount x $item_norm for next join.")
+            record_audit(mut ctx, "invgive", display, "queued:$item_norm:$amount")
+        } else {
+            set_reply(mut ctx, "[InvWatch] Offline queue full for $display (limit $MAX_OFFLINE_QUEUE).")
+        }
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_clear(mut ctx: xb_api.HotPluginContext, is_ender: bool, args: [str]) -> i32 {
+    if args.is_empty() {
+        let usage = if is_ender {
+            "/enderclear <player> [item]"
+        } else {
+            "/invclear <player> [item]"
+        }
+        set_reply(mut ctx, "[InvWatch] Usage: $usage")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let target_raw = args[0]
+    let target_lower = to_lower_ascii(target_raw)
+    let item_filter = if args.len() >= 2u64 {
+        xb_api.own_str(args[1])
+    } else {
+        xb_api.own_str("")
+    }
+    let display = display_name_for(ctx, target_lower, target_raw)
+    let store_key = if is_ender { "ec:$target_lower" } else { "inv:$target_lower" }
+    let prev = match ctx.kv.get_view(store_key) {
+        .Some(s) => xb_api.own_str(s),
+        .None => xb_api.own_str(EMPTY_SNAP),
+    }
+    let (updated, removed_stacks, removed_items) = clear_snap(prev, item_filter)
+    ctx.kv.insert(xb_api.own_str(store_key), xb_api.own_str(updated))
+
+    if is_ender {
+        if item_filter.is_empty() {
+            set_reply(mut ctx, "[InvWatch] Cleared $display's enderchest ($removed_items item(s) across $removed_stacks stack(s)).")
+            record_audit(mut ctx, "enderclear", display, "all:$removed_items")
+        } else {
+            let norm = normalize_item_name(item_filter)
+            set_reply(mut ctx, "[InvWatch] Cleared $removed_items x $norm from $display's enderchest.")
+            record_audit(mut ctx, "enderclear", display, "$norm:$removed_items")
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let online_id = resolve_online_id(ctx, target_lower)
+    if online_id != 0u64 {
+        if item_filter.is_empty() {
+            ctx.emit_clear_inventory(online_id)
+        } else {
+            ctx.emit_restore_inventory(online_id, updated)
+        }
+    }
+    let status = if online_id != 0u64 { "online" } else { "offline" }
+    if item_filter.is_empty() {
+        set_reply(mut ctx, "[InvWatch] Cleared $display's $status inventory ($removed_items item(s) across $removed_stacks stack(s)).")
+        record_audit(mut ctx, "invclear", display, "$status:all:$removed_items")
+    } else {
+        let norm = normalize_item_name(item_filter)
+        set_reply(mut ctx, "[InvWatch] Cleared $removed_items x $norm from $display's $status inventory.")
+        record_audit(mut ctx, "invclear", display, "$status:$norm:$removed_items")
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_clone(mut ctx: xb_api.HotPluginContext, is_ender: bool, args: [str]) -> i32 {
+    if args.len() < 2u64 {
+        let usage = if is_ender {
+            "/enderclone <source> <target>"
+        } else {
+            "/invclone <source> <target>"
+        }
+        set_reply(mut ctx, "[InvWatch] Usage: $usage")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let src_raw = args[0]
+    let dst_raw = args[1]
+    let src_lower = to_lower_ascii(src_raw)
+    let dst_lower = to_lower_ascii(dst_raw)
+    let src_display = display_name_for(ctx, src_lower, src_raw)
+    let dst_display = display_name_for(ctx, dst_lower, dst_raw)
+    let prefix = if is_ender { "ec" } else { "inv" }
+    let label = if is_ender { "enderchest" } else { "inventory" }
+    let src_snap_opt: Option<str> = match ctx.kv.get_view("$prefix:$src_lower") {
+        .Some(s) => .Some(xb_api.own_str(s)),
+        .None => .None,
+    }
+    let .Some(src_snap) = src_snap_opt else {
+        set_reply(mut ctx, "[InvWatch] No $label snapshot found for $src_display.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    ctx.kv.insert(xb_api.own_str("$prefix:$dst_lower"), xb_api.own_str(src_snap))
+    if is_ender {
+        set_reply(mut ctx, "[InvWatch] Cloned $src_display's enderchest onto $dst_display.")
+        record_audit(mut ctx, "enderclone", dst_display, "from=$src_display")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let dst_id = resolve_online_id(ctx, dst_lower)
+    if dst_id != 0u64 {
+        ctx.emit_restore_inventory(dst_id, src_snap)
+        set_reply(mut ctx, "[InvWatch] Cloned $src_display's inventory onto online player $dst_display.")
+        record_audit(mut ctx, "invclone", dst_display, "online:from=$src_display")
+    } else {
+        set_reply(mut ctx, "[InvWatch] Cloned $src_display's inventory snapshot onto offline player $dst_display.")
+        record_audit(mut ctx, "invclone", dst_display, "offline:from=$src_display")
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+pub fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    let trimmed = ctx.text_arg.trim()
+    let raw = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if raw.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let words = split_words(raw)
+    if words.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let label = to_lower_ascii(words[0])
+    let .Some(cmd) = parse_cmd_label(label) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.handled_command = true
+    ctx.cancel_event = true
+
+    if ctx.actor_op_level < REQUIRED_OP_LEVEL {
+        set_reply(mut ctx, "[InvWatch] You do not have permission to use this command.")
+        record_audit(mut ctx, cmd_audit_name(cmd), "-", "denied:op=${ctx.actor_op_level}")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let args: Vec<str> = []
+    for i in 1u64..words.len() {
+        args.push(xb_api.own_str(words[i]))
+    }
+    match cmd {
+        .InvSee => handle_see(mut ctx, false, args.view_of()),
+        .EnderSee => handle_see(mut ctx, true, args.view_of()),
+        .InvGive => handle_give(mut ctx, false, args.view_of()),
+        .EnderGive => handle_give(mut ctx, true, args.view_of()),
+        .InvClear => handle_clear(mut ctx, false, args.view_of()),
+        .EnderClear => handle_clear(mut ctx, true, args.view_of()),
+        .InvClone => handle_clone(mut ctx, false, args.view_of()),
+        .EnderClone => handle_clone(mut ctx, true, args.view_of()),
+    }
+}

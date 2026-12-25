@@ -1,0 +1,374 @@
+namespace xb_invwatch
+
+priv fn join_player(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    snap: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.actor_inventory_snap = xb_api.own_str(snap)
+    handle_event(mut ctx)
+}
+
+priv fn quit_player(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    snap: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_inventory_snap = xb_api.own_str(snap)
+    handle_event(mut ctx)
+}
+
+priv fn run_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "invsee views online and offline snapshots and opens viewer session" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 1u64, "Admin", 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    assert join_player(
+        mut ctx,
+        2u64,
+        2u64,
+        "Steve",
+        0u8,
+        "sel=0;0:minecraft:diamond:16:0:0;36:minecraft:diamond_sword:1:12:1561",
+    ) == xb_api.HOT_RET_ALLOW
+
+    // Online view via alias /isee
+    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/isee steve") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("Steve (online) inventory (2 stacks)")
+    assert ctx.reply_text.contains("[0] minecraft:diamond x16")
+    assert ctx.reply_text.contains("[36] minecraft:diamond_sword x1")
+    assert ctx.kv.get_view("viewer:admin") is .Some(v) && v == "inv:steve"
+
+    // Container click updates snapshot before quit
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, 4u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Steve")
+    ctx.actor_inventory_snap = xb_api.own_str("sel=1;1:minecraft:golden_apple:4:0:0")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view("inv:steve") is .Some(s) && s == "sel=1;1:minecraft:golden_apple:4:0:0"
+
+    // Quit preserves latest snapshot and closes viewer if any
+    assert quit_player(mut ctx, 5u64, 2u64, "Steve", "sel=2;2:minecraft:emerald:7:0:0") == xb_api.HOT_RET_ALLOW
+
+    // Offline view via /inventorysee
+    assert run_cmd(mut ctx, 6u64, 1u64, "Admin", 2u8, "/inventorysee Steve") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Steve (offline) inventory (1 stacks)")
+    assert ctx.reply_text.contains("[2] minecraft:emerald x7")
+
+    // Unknown target reports missing snapshot
+    assert run_cmd(mut ctx, 7u64, 1u64, "Admin", 2u8, "/inv nobody") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("No inventory snapshot found for nobody.")
+}
+
+test "invgive emits immediately when online and queues for rejoin when offline" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 1u64, "Admin", 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    assert join_player(mut ctx, 2u64, 2u64, "Bob", 0u8, "sel=0") == xb_api.HOT_RET_ALLOW
+
+    // Online give chunked at 64 (100 -> 64 + 36)
+    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/igive Bob diamond 100") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .GiveItem { target, item_name, count }
+        && target == 2u64 && item_name == "minecraft:diamond" && count == 64u8
+    assert ctx.actions[1] is .GiveItem { target, item_name, count }
+        && target == 2u64 && item_name == "minecraft:diamond" && count == 36u8
+    assert ctx.reply_text.contains("online player Bob")
+
+    // Bob logs out; give is queued into lists["queue:bob"]
+    assert quit_player(mut ctx, 4u64, 2u64, "Bob", "") == xb_api.HOT_RET_ALLOW
+    assert run_cmd(mut ctx, 5u64, 1u64, "Admin", 2u8, "/invgive bob golden_apple 70") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.is_empty()
+    assert ctx.reply_text.contains("offline; queued 70 x minecraft:golden_apple")
+    assert ctx.lists.get_view("queue:bob") is .Some(q) && q.len() == 1u64 && q[0] == "minecraft:golden_apple:70"
+
+    // Bob rejoins on new connection ID 42 -> queued items auto-delivered and queue cleared
+    assert join_player(mut ctx, 6u64, 42u64, "Bob", 0u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .GiveItem { target, item_name, count }
+        && target == 42u64 && item_name == "minecraft:golden_apple" && count == 64u8
+    assert ctx.actions[1] is .GiveItem { target, item_name, count }
+        && target == 42u64 && item_name == "minecraft:golden_apple" && count == 6u8
+    assert ctx.actions[2] is .SendMessage { target, text }
+        && target == 42u64 && text.contains("Delivered 70 queued item(s)")
+    assert ctx.lists.get_view("queue:bob") is .Some(q_after) && q_after.is_empty()
+
+    // Invalid amount rejected
+    assert run_cmd(mut ctx, 7u64, 1u64, "Admin", 2u8, "/inventorygive Bob diamond 0") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Amount must be between 1 and")
+    assert ctx.actions.is_empty()
+}
+
+test "invclear supports full and filtered clear on online and offline players" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(
+        mut ctx,
+        1u64,
+        5u64,
+        "Alice",
+        0u8,
+        "sel=1;0:minecraft:cobblestone:32:0:0;1:minecraft:diamond:4:0:0",
+    ) == xb_api.HOT_RET_ALLOW
+
+    // Filtered clear removes only cobblestone and emits RestoreInventory
+    assert run_cmd(mut ctx, 2u64, 1u64, "Admin", 2u8, "/iclear Alice cobblestone") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .RestoreInventory { target, serialized }
+        && target == 5u64 && serialized == "sel=1;1:minecraft:diamond:4:0:0"
+    assert ctx.reply_text.contains("Cleared 32 x minecraft:cobblestone")
+
+    // Full clear emits ClearInventory
+    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/inventoryclear Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .ClearInventory { target } && target == 5u64
+    assert ctx.kv.get_view("inv:alice") is .Some(empty) && empty == "sel=1"
+}
+
+test "invclone emits RestoreInventory onto online target and handles offline and missing source" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let kit = "sel=0;0:minecraft:iron_sword:1:0:250;1:minecraft:bread:16:0:0"
+    assert join_player(mut ctx, 1u64, 10u64, "Template", 0u8, kit) == xb_api.HOT_RET_ALLOW
+    assert join_player(mut ctx, 2u64, 20u64, "Runner", 0u8, "sel=0") == xb_api.HOT_RET_ALLOW
+
+    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/iclone Template Runner") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .RestoreInventory { target, serialized }
+        && target == 20u64 && serialized == kit
+    assert ctx.kv.get_view("inv:runner") is .Some(cloned) && cloned == kit
+
+    // Offline clone updates snapshot without emitting action
+    assert quit_player(mut ctx, 4u64, 20u64, "Runner", "") == xb_api.HOT_RET_ALLOW
+    assert run_cmd(mut ctx, 5u64, 1u64, "Admin", 2u8, "/inventoryclone Template Runner") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.is_empty()
+    assert ctx.reply_text.contains("offline player Runner")
+
+    // Missing source fails cleanly
+    assert run_cmd(mut ctx, 6u64, 1u64, "Admin", 2u8, "/invclone Ghost Runner") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("No inventory snapshot found for Ghost.")
+}
+
+test "enderchest suite endersee endergive enderclear enderclone" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 1u64, "Admin", 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    assert join_player(mut ctx, 2u64, 2u64, "Alex", 0u8, "sel=0") == xb_api.HOT_RET_ALLOW
+
+    // Initially empty
+    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/esee Alex") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Alex (online) enderchest: empty")
+    assert ctx.kv.get_view("viewer:admin") is .Some(v) && v == "ec:alex"
+
+    // Give items (merges into existing stack and spills to slot 1)
+    assert run_cmd(mut ctx, 4u64, 1u64, "Admin", 2u8, "/egive Alex shulker_box 10") == xb_api.HOT_RET_CANCEL
+    assert run_cmd(mut ctx, 5u64, 1u64, "Admin", 2u8, "/enderchestgive Alex emerald 100") == xb_api.HOT_RET_CANCEL
+    assert run_cmd(mut ctx, 6u64, 1u64, "Admin", 2u8, "/enderchestsee Alex") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("[0] minecraft:shulker_box x10")
+    assert ctx.reply_text.contains("[1] minecraft:emerald x64")
+    assert ctx.reply_text.contains("[2] minecraft:emerald x36")
+
+    // Clone Alex's enderchest onto Admin
+    assert run_cmd(mut ctx, 7u64, 1u64, "Admin", 2u8, "/eclone Alex Admin") == xb_api.HOT_RET_CANCEL
+    assert ctx.kv.get_view("ec:admin") is .Some(ec_a) && ec_a.contains("minecraft:shulker_box:10")
+
+    // Filtered clear removes emerald only
+    assert run_cmd(mut ctx, 8u64, 1u64, "Admin", 2u8, "/eclear Alex emerald") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Cleared 100 x minecraft:emerald")
+    assert run_cmd(mut ctx, 9u64, 1u64, "Admin", 2u8, "/endersee Alex") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("minecraft:shulker_box x10")
+    assert !ctx.reply_text.contains("emerald")
+
+    // Full clear empties Admin's cloned enderchest
+    assert run_cmd(mut ctx, 10u64, 1u64, "Admin", 2u8, "/enderchestclear Admin") == xb_api.HOT_RET_CANCEL
+    assert ctx.kv.get_view("ec:admin") is .Some(ec_empty) && ec_empty == "sel=0"
+
+    // Overflow beyond 27 stacks reports unstored count
+    assert run_cmd(mut ctx, 11u64, 1u64, "Admin", 2u8, "/endergive Overflow diamond 1800") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Added 1728 x minecraft:diamond")
+    assert ctx.reply_text.contains("72 overflow not stored")
+}
+
+test "permission gate denies non-ops and leaves state untouched" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 1u64, "Guest", 0u8, "sel=0;0:minecraft:dirt:5:0:0") == xb_api.HOT_RET_ALLOW
+    assert run_cmd(mut ctx, 2u64, 1u64, "Guest", 0u8, "/invsee Guest") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("permission")
+    assert ctx.actions.is_empty()
+
+    assert run_cmd(mut ctx, 3u64, 1u64, "Guest", 1u8, "/invgive Guest diamond 64") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("permission")
+    assert ctx.actions.is_empty()
+    assert ctx.lists.get_view("queue:guest") is .None
+
+    assert run_cmd(mut ctx, 4u64, 1u64, "Guest", 0u8, "/invclear Guest") == xb_api.HOT_RET_CANCEL
+    assert ctx.kv.get_view("inv:guest") is .Some(s) && s == "sel=0;0:minecraft:dirt:5:0:0"
+
+    // Unrelated commands pass through
+    assert run_cmd(mut ctx, 5u64, 1u64, "Guest", 0u8, "/help") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command && !ctx.cancel_event
+}
+
+test "reload preserves snapshots queues viewer sessions and audit log stays bounded" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 1u64, "Admin", 2u8, "sel=0;0:minecraft:diamond:3:0:0") == xb_api.HOT_RET_ALLOW
+    assert run_cmd(mut ctx, 2u64, 1u64, "Admin", 2u8, "/invgive OfflineUser emerald 5") == xb_api.HOT_RET_CANCEL
+    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/invsee Admin") == xb_api.HOT_RET_CANCEL
+
+    // Reload preserves everything
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 4u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view("inv:admin") is .Some(inv_a) && inv_a == "sel=0;0:minecraft:diamond:3:0:0"
+    assert ctx.kv.get_view("viewer:admin") is .Some(v) && v == "inv:admin"
+    assert ctx.lists.get_view("queue:offlineuser") is .Some(q) && q.len() == 1u64
+
+    // Exceed AUDIT_LOG_CAP (256) and assert exact cap
+    for i in 0u64..270u64 {
+        let _ = run_cmd(mut ctx, 10u64 + i, 1u64, "Admin", 2u8, "/invsee Admin")
+    }
+    assert ctx.lists.get_view(AUDIT_LOG_KEY) is .Some(log) && log.len() == AUDIT_LOG_CAP
+    // Latest entry matches final tick 279
+    assert ctx.lists.get_view(AUDIT_LOG_KEY) is .Some(log2) && log2[AUDIT_LOG_CAP - 1u64].contains("t=279")
+}
+
+priv fn fuzz_player(idx: u64) -> str {
+    if idx == 0u64 { "Alice" }
+    else if idx == 1u64 { "Bob" }
+    else { "Carol" }
+}
+
+priv fn fuzz_item(idx: u64) -> str {
+    if idx == 0u64 { "diamond" }
+    else if idx == 1u64 { "emerald" }
+    else { "bread" }
+}
+
+priv fn run_invwatch_fuzz(ops: [u8]) -> (u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for i in 0u64..ops.len() {
+        let b = ops[i].to_u64()
+        let op = b % 9u64
+        let p = fuzz_player((b / 9u64) % 3u64)
+        let it = fuzz_item((b / 27u64) % 3u64)
+        let amt = (b % 20u64) + 1u64
+        let tick = i + 1u64
+        let pid = ((b / 9u64) % 3u64) + 1u64
+
+        if op == 0u64 {
+            assert join_player(mut ctx, tick, pid, p, 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
+        } else if op == 1u64 {
+            assert quit_player(mut ctx, tick, pid, p, "") == xb_api.HOT_RET_ALLOW
+        } else if op == 2u64 {
+            assert run_cmd(mut ctx, tick, 99u64, "Op", 2u8, "/invsee $p") == xb_api.HOT_RET_CANCEL
+        } else if op == 3u64 {
+            assert run_cmd(mut ctx, tick, 99u64, "Op", 2u8, "/invgive $p $it $amt") == xb_api.HOT_RET_CANCEL
+        } else if op == 4u64 {
+            assert run_cmd(mut ctx, tick, 99u64, "Op", 2u8, "/endergive $p $it $amt") == xb_api.HOT_RET_CANCEL
+        } else if op == 5u64 {
+            assert run_cmd(mut ctx, tick, 99u64, "Op", 2u8, "/invclear $p $it") == xb_api.HOT_RET_CANCEL
+        } else if op == 6u64 {
+            assert run_cmd(mut ctx, tick, 99u64, "Op", 2u8, "/enderclear $p") == xb_api.HOT_RET_CANCEL
+        } else if op == 7u64 {
+            let dst = fuzz_player(((b / 9u64) + 1u64) % 3u64)
+            assert run_cmd(mut ctx, tick, 99u64, "Op", 2u8, "/invclone $p $dst") == xb_api.HOT_RET_CANCEL
+        } else {
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, tick, 1u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        }
+
+        // Audit log invariant holds on every step.
+        if ctx.lists.get_view(AUDIT_LOG_KEY) is .Some(log) {
+            assert log.len() <= AUDIT_LOG_CAP
+        }
+    }
+
+    let log_len = match ctx.lists.get_view(AUDIT_LOG_KEY) {
+        .Some(log) => log.len(),
+        .None => 0u64,
+    }
+    (ctx.events_handled, ctx.reload_count, log_len)
+}
+
+/// Pure-Blood VM-fuzzable invariant & determinism test (`blood test plugins/xb_invwatch --engine vm --fuzz 3s`).
+test "fuzz invwatch snapshots queues and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(48u64)
+    let r1 = run_invwatch_fuzz(ops.view_of())
+    let r2 = run_invwatch_fuzz(ops.view_of())
+    assert r1 == r2
+}
+
+test "offline invgive queue is capped at MAX_OFFLINE_QUEUE" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for _ in 0u64..(MAX_OFFLINE_QUEUE + 5u64) {
+        ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+        ctx.actor_id = 1u64
+        ctx.actor_name = xb_api.own_str("Admin")
+        ctx.actor_op_level = 2u8
+        ctx.text_arg = xb_api.own_str("/invgive OfflineBob minecraft:diamond 1")
+        let _ = handle_event(mut ctx)
+    }
+    let q_len = match ctx.lists.get_view("queue:offlinebob") {
+        .Some(q) => q.len(),
+        .None => 0u64,
+    }
+    assert q_len == MAX_OFFLINE_QUEUE
+    assert ctx.reply_text.contains("queue full")
+}
